@@ -46,3 +46,5 @@ Inside DOSBox: `C:` = `game\`, `D:` = the game CD, `E:` = the demo CD. The game'
 
 DOSBox ECE r4230, `machine=svga_s3`, `memsize=32`, `core=auto`, `cycles=30000` (fixed), `output=openglnb`,
 `windowresolution=1280x960`. The game is set up for Sound Blaster 16 (220/7/5), the high-res 640x480 video mode and UniVBE.
+
+Why it runs badly and what to try: [docs/performance.md](docs/performance.md). Opt-in overlays are in `dosbox\experiments\`.
