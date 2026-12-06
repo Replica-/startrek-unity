@@ -1,0 +1,21 @@
+# Game data, CD images and original archive (copyrighted; never commit)
+/game/
+/cd/
+/archive/
+/extras/
+*.bin
+*.cue
+*.iso
+*.img
+*.zip
+
+# DOSBox builds (copied by tools/setup-runtime.ps1)
+/runtime/
+
+# DOSBox / game runtime leftovers
+stdout.txt
+stderr.txt
+*.SWP
+capture/
+glide.*
+dosbox/mapper.map

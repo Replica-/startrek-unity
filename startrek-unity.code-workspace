@@ -1,0 +1,46 @@
+{
+	"folders": [
+		{ "path": "." }
+	],
+	"settings": {
+		"files.exclude": {
+			"archive": true,
+			"cd": true,
+			"runtime": true
+		},
+		"search.exclude": {
+			"game": true,
+			"extras": true
+		},
+		"files.associations": {
+			"*.conf": "ini"
+		}
+	},
+	"launch": {
+		"version": "0.2.0",
+		"configurations": []
+	},
+	"tasks": {
+		"version": "2.0.0",
+		"tasks": [
+			{
+				"label": "Launch game",
+				"type": "shell",
+				"command": "powershell -NoProfile -ExecutionPolicy Bypass -File ${workspaceFolder}/launch.ps1",
+				"problemMatcher": []
+			},
+			{
+				"label": "Launch eXoDOS menu",
+				"type": "shell",
+				"command": "powershell -NoProfile -ExecutionPolicy Bypass -File ${workspaceFolder}/launch.ps1 -Mode menu",
+				"problemMatcher": []
+			},
+			{
+				"label": "Game setup (SETUP.EXE)",
+				"type": "shell",
+				"command": "powershell -NoProfile -ExecutionPolicy Bypass -File ${workspaceFolder}/launch.ps1 -Mode setup",
+				"problemMatcher": []
+			}
+		]
+	}
+}
