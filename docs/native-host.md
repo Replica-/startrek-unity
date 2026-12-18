@@ -99,3 +99,39 @@ Other facts learned:
    handler on its own stack frame. This is also the place where pacing/frame rate becomes ours to control.
 3. VBE: `INT 10h AX=4F00h/4F01h/4F02h/4F05h`, window and framebuffer, then show it with Direct3D or SDL.
 4. Keyboard (INT 09h + port 60h), mouse (INT 33h), then sound.
+
+## Milestone 3 result: timer, VESA mode set, mouse; stops at the sound driver
+
+New in `host\host.c`:
+
+- **Timer**: the game programs PIT channel 0 itself (`out 43h/40h`, captured by the host's port-I/O emulation) to divisor
+  **16384 = 72.826 Hz**, matching the DOSBox-X trace. A timer thread (`timer_thread`) waits on the performance counter at the
+  *current PIT rate*, then briefly suspends the main thread and pushes an IRETD frame whose handler is the game's INT 08h
+  routine. A small trampoline restores the interrupted code, so game code runs natively on the main thread.
+  Verified: 2 ticks were delivered into the game's handler and the game carried on normally afterwards. Not yet measured over a long
+  run (the game currently stops a few ticks after programming the timer, see below).
+- **Port I/O**: `IN`/`OUT` instructions are emulated in the exception handler (PIT, PIC end-of-interrupt, a toggling `3DAh`
+  retrace bit, everything else logged).
+- **Low DOS memory pool** at `0xE9000..0xEFFFF`: the tail of object 1's 64 KB-rounded reservation. `INT 31h AX=0100h` hands out
+  blocks and returns **invented selectors** (`0x1000`+): when the game loads one into a segment register the host emulates the
+  `mov sreg` and remembers the base, and `ES:[disp]` accesses are then re-pointed at that block.
+- **VBE**: `INT 31h AX=0300h` (real-mode interrupt) answers `4F00h` (info, mode list 101h/110h/111h) and `4F01h` (mode info);
+  direct `INT 10h` handles `4F02h` set mode (the game asked for **mode 101h**, 640x480x8) and `4F05h` window position.
+  **This is the first video call reached natively.** Banked drawing writes to `0xA0000`, which is inside object 1 here, so the
+  display path still has to be built (below).
+- **Mouse** (`INT 33h`): installed, 2 buttons; the calls (range, sensitivity, handler) are accepted and ignored.
+- The game then loads `D:\legaleze.spr` (legal screen), opens `C:\STTNG\HMIDRV.386` (the HMI sound driver) and stops there.
+
+### The sound wall (next)
+
+`HMIDRV.386` and the HMI library code linked into the game load far pointers (`lds edx,[esp+1Ch]`, segment descriptors
+from `INT 31h AX=0000h`/`0007h`/`0009h`). A 32-bit Windows process can't create descriptors, so the driver can't run as-is.
+Plan: don't run HMI's driver at all. Intercept the HMI entry points the game uses (init, play sample, play MIDI, volume) and
+provide them from the host (OPL/MIDI synth + PCM mixer on WASAPI). First step: find the HMI API calls (function table in
+the game code around obj1+`0xCF000`) and see how much of it can be satisfied with stubs so the game gets past startup silently.
+
+### Display (also next)
+
+The game's drawing goes to a 64 KB window at `0xA0000` selected by `4F05h`. Since `0xA0000` is inside object 1 here, plan:
+patch the video-memory addresses (found by scanning for `A0000h`-relative accesses) or catch writes to a fake window, copy each
+bank into a 640x480 backing surface on bank switch/present, and show that surface with a GPU swap chain at the monitor's rate.

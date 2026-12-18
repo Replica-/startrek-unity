@@ -61,7 +61,9 @@ static int load_objects(void)
     for (uint32_t i = 0; i < h->nobj; i++) {
         memcpy(&g_obj[i], g_file + g_img.le_off + h->obj_tbl + i * sizeof(LE_OBJECT), sizeof(LE_OBJECT));
         LE_OBJECT *o = &g_obj[i];
-        SIZE_T sz = (o->vsize + 0xFFF) & ~0xFFFu;
+        /* round the reservation up to the next 64 KB boundary: Windows only hands out such units, and the tail of
+         * object 1 becomes the DOS-memory pool (see POOL_BASE) */
+        SIZE_T sz = ((o->base + o->vsize + 0xFFFFu) & ~0xFFFFu) - o->base;
         void *p = VirtualAlloc((void *)(uintptr_t)o->base, sz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (p != (void *)(uintptr_t)o->base) {
             LOG("cannot map object %u at 0x%08x (size 0x%x): error %lu\n", i + 1, o->base, (unsigned)sz, GetLastError());
@@ -231,6 +233,174 @@ static int dos21(CONTEXT *c)
     return 0;
 }
 
+/* ---- DOS memory pool (the only free low addresses: the gap between the two LE objects) ---- */
+#define POOL_BASE 0xE9000u
+#define POOL_END  0xF0000u
+static uint32_t g_pool_top = POOL_BASE;
+#define FAKE_SEL_BASE 0x1000u            /* invented selector values; segment loads of these are emulated */
+static uint32_t g_fake_base[16];         /* base address for fake selector FAKE_SEL_BASE + 8*n */
+static int g_nfake;
+static uint32_t g_vseg[6];               /* virtual segment base for ES CS SS DS FS GS (0 = flat) */
+
+static uint32_t pool_alloc(uint32_t bytes)
+{
+    uint32_t a = g_pool_top, n = (bytes + 15) & ~15u;
+    if (a + n > POOL_END) return 0;
+    g_pool_top += n; memset((void *)(uintptr_t)a, 0, n);
+    return a;
+}
+
+/* ---- Minimal VBE (INT 10h AX=4Fxx) ---- */
+typedef struct { uint16_t mode, w, h, bpp; } VMODE;
+static const VMODE g_vmodes[] = { {0x101, 640, 480, 8}, {0x110, 640, 480, 15}, {0x111, 640, 480, 16} };
+static int g_cur_mode = 3;
+
+static const VMODE *find_mode(unsigned m) { for (unsigned i = 0; i < sizeof g_vmodes / sizeof *g_vmodes; i++) if (g_vmodes[i].mode == m) return &g_vmodes[i]; return NULL; }
+
+static void vbe_info(uint8_t *b, uint16_t seg, uint16_t off)
+{
+    memset(b, 0, 512);
+    memcpy(b, "VESA", 4); *(uint16_t *)(b + 4) = 0x0200;
+    *(uint16_t *)(b + 6) = off + 0x100; *(uint16_t *)(b + 8) = seg;          /* OEM string far ptr */
+    memcpy(b + 0x100, "startrek-unity host", 20);
+    *(uint32_t *)(b + 0xA) = 1;                                              /* capabilities: 8-bit DAC */
+    *(uint16_t *)(b + 0xE) = off + 0x120; *(uint16_t *)(b + 0x10) = seg;     /* mode list far ptr */
+    uint16_t *ml = (uint16_t *)(b + 0x120);
+    for (unsigned i = 0; i < sizeof g_vmodes / sizeof *g_vmodes; i++) ml[i] = g_vmodes[i].mode;
+    ml[sizeof g_vmodes / sizeof *g_vmodes] = 0xFFFF;
+    *(uint16_t *)(b + 0x12) = 64;                                            /* 4 MB */
+}
+static int vbe_modeinfo(uint8_t *b, unsigned mode)
+{
+    const VMODE *m = find_mode(mode); if (!m) return 0;
+    memset(b, 0, 256);
+    *(uint16_t *)(b + 0) = 0x1B;  b[2] = 7; *(uint16_t *)(b + 4) = 64; *(uint16_t *)(b + 6) = 64; *(uint16_t *)(b + 8) = 0xA000;
+    *(uint16_t *)(b + 0x10) = (uint16_t)(m->w * ((m->bpp + 7) / 8)); *(uint16_t *)(b + 0x12) = m->w; *(uint16_t *)(b + 0x14) = m->h;
+    b[0x16] = 8; b[0x17] = 16; b[0x18] = 1; b[0x19] = (uint8_t)m->bpp; b[0x1A] = 1; b[0x1B] = m->bpp == 8 ? 4 : 6; b[0x1D] = 0; b[0x1E] = 1;
+    if (m->bpp == 16) { b[0x1F] = 5; b[0x20] = 11; b[0x21] = 6; b[0x22] = 5; b[0x23] = 5; b[0x24] = 0; }
+    if (m->bpp == 15) { b[0x1F] = 5; b[0x20] = 10; b[0x21] = 5; b[0x22] = 5; b[0x23] = 5; b[0x24] = 0; }
+    return 1;
+}
+
+/* DPMI 0300: simulate a real-mode interrupt. Only the video BIOS is answered. */
+static int dpmi_rm_int(CONTEXT *c)
+{
+    uint8_t *rm = (uint8_t *)(uintptr_t)c->Edi;
+    uint8_t intno = (uint8_t)c->Ebx;
+    uint32_t *eax = (uint32_t *)(rm + 0x1C), *ecx = (uint32_t *)(rm + 0x18);
+    uint16_t es = *(uint16_t *)(rm + 0x22), di = (uint16_t)*(uint32_t *)(rm + 0x00);
+    uint8_t *buf = (uint8_t *)(uintptr_t)(((uint32_t)es << 4) + di);
+    if (intno == 0x10 && ((*eax >> 8) & 0xFF) == 0x4F) {
+        unsigned fn = *eax & 0xFF;
+        if (fn == 0) { vbe_info(buf, es, di); *eax = 0x004F; LOG("  VBE 4F00 info -> buffer %04x:%04x\n", es, di); CF_CLEAR(c); return 1; }
+        if (fn == 1) { int ok = vbe_modeinfo(buf, *ecx & 0xFFFF); *eax = ok ? 0x004F : 0x014F; LOG("  VBE 4F01 mode %lx -> %s\n", (unsigned long)(*ecx & 0xFFFF), ok ? "ok" : "unsupported"); CF_CLEAR(c); return 1; }
+    }
+    LOG("  DPMI 0300: unhandled real-mode INT %02Xh AX=%04lX\n", intno, (unsigned long)(*eax & 0xFFFF));
+    return 0;
+}
+
+/* ---- PIT / port I/O ---- */
+static volatile uint32_t g_pit_div = 65536;            /* PIT channel 0 divisor (65536 = 18.2 Hz default) */
+static int g_pit_lohi, g_pit_mode_lohi = 1;            /* byte pairing state for channel 0 writes */
+static uint32_t io_in(unsigned port, int size)
+{
+    static unsigned retrace;
+    (void)size;
+    if (port == 0x3DA) { retrace++; return ((retrace & 4) ? 8 : 0) | ((retrace & 2) ? 1 : 0); }   /* toggling retrace bits */
+    if (port == 0x60) return 0;
+    return 0;
+}
+static void io_out(unsigned port, int size, uint32_t v)
+{
+    static unsigned logged;
+    (void)size;
+    if (port == 0x43) { g_pit_mode_lohi = ((v >> 4) & 3) == 3; if (((v >> 6) & 3) == 0) g_pit_lohi = 0; return; }
+    if (port == 0x40) {
+        if (!g_pit_lohi) { g_pit_div = (g_pit_div & 0xFF00) | (v & 0xFF); if (g_pit_mode_lohi) g_pit_lohi = 1; else g_pit_div = v & 0xFF ? v & 0xFF : 256; }
+        else { g_pit_div = (g_pit_div & 0xFF) | ((v & 0xFF) << 8); g_pit_lohi = 0; if (g_pit_div == 0) g_pit_div = 65536;
+               LOG("  PIT channel 0 divisor = %u (%.3f Hz)\n", (unsigned)g_pit_div, 1193182.0 / g_pit_div); }
+        return;
+    }
+    if (port == 0x20 || port == 0xA0 || port == 0x21 || port == 0xA1) return;   /* PIC EOI / mask */
+    if (logged++ < 40) LOG("  OUT port %03Xh = %02lX\n", port, (unsigned long)v);
+}
+
+/* ---- Timer thread: delivers the game's INT 08h handler at the PIT rate ---- */
+static HANDLE g_main_thread;
+static uint8_t *g_iret_stub;                           /* default vector target: a single IRETD */
+static volatile LONG g_isr_active;
+static volatile uint32_t g_isr_ret;                    /* where the trampoline resumes the interrupted code */
+static uint8_t *g_isr_tramp;
+static volatile unsigned g_ticks_delivered, g_ticks_skipped;
+
+static DWORD WINAPI timer_thread(LPVOID unused)
+{
+    LARGE_INTEGER f, now, next; (void)unused;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&next);
+    for (;;) {
+        double period = (double)g_pit_div / 1193182.0;
+        next.QuadPart += (LONGLONG)(period * (double)f.QuadPart);
+        for (;;) {
+            QueryPerformanceCounter(&now);
+            LONGLONG left = next.QuadPart - now.QuadPart;
+            if (left <= 0) break;
+            if (left > f.QuadPart / 500) Sleep(1); else YieldProcessor();
+        }
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - next.QuadPart > f.QuadPart / 5) next = now;           /* fell far behind: resync */
+        uint32_t handler = g_vec[8];
+        if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
+        if (!g_vif || g_isr_active) { g_ticks_skipped++; continue; }
+        SuspendThread(g_main_thread);
+        CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= 0x10000 && cx.Eip < POOL_BASE && !g_isr_active) {
+            uint32_t *sp = (uint32_t *)(uintptr_t)cx.Esp;
+            g_isr_ret = cx.Eip; g_isr_active = 1;
+            *--sp = cx.EFlags;                      /* IRETD frame: EIP, CS, EFLAGS (handler pops them) */
+            *--sp = cx.SegCs;
+            *--sp = (uint32_t)(uintptr_t)g_isr_tramp;
+            cx.Esp = (DWORD)(uintptr_t)sp; cx.Eip = handler;
+            SetThreadContext(g_main_thread, &cx);
+            g_ticks_delivered++;
+            if ((g_ticks_delivered % 200) == 0) LOG("timer: %u ticks delivered, %u skipped\n", g_ticks_delivered, g_ticks_skipped);
+        } else g_ticks_skipped++;
+        ResumeThread(g_main_thread);
+    }
+}
+
+static void start_timer(void)
+{
+    uint8_t *page = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    g_iret_stub = page; page[0] = 0xCF;                                  /* iretd */
+    g_isr_tramp = page + 16;                                             /* mov [g_isr_active],0 ; jmp [g_isr_ret] */
+    g_isr_tramp[0] = 0xC7; g_isr_tramp[1] = 0x05; *(uint32_t *)(g_isr_tramp + 2) = (uint32_t)(uintptr_t)&g_isr_active; *(uint32_t *)(g_isr_tramp + 6) = 0;
+    g_isr_tramp[10] = 0xFF; g_isr_tramp[11] = 0x25; *(uint32_t *)(g_isr_tramp + 12) = (uint32_t)(uintptr_t)&g_isr_ret;
+    for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CreateThread(NULL, 0, timer_thread, NULL, 0, NULL);
+}
+
+/* ---- decoding helpers for emulating faulting instructions ---- */
+static DWORD *reg32(CONTEXT *c, int r)
+{
+    switch (r) { case 0: return &c->Eax; case 1: return &c->Ecx; case 2: return &c->Edx; case 3: return &c->Ebx;
+                 case 4: return &c->Esp; case 5: return &c->Ebp; case 6: return &c->Esi; default: return &c->Edi; }
+}
+/* effective address of a modrm operand at m (modrm byte); returns the number of bytes used by modrm+sib+disp, or -1 for a register operand */
+static int modrm_ea(const uint8_t *m, CONTEXT *c, uint32_t *ea)
+{
+    int mod = m[0] >> 6, rm = m[0] & 7, n = 1; uint32_t a = 0;
+    if (mod == 3) return -1;
+    if (rm == 4) {
+        uint8_t sib = m[n++]; int scale = sib >> 6, idx = (sib >> 3) & 7, base = sib & 7;
+        if (idx != 4) a += *reg32(c, idx) << scale;
+        if (base == 5 && mod == 0) { a += *(const uint32_t *)(m + n); n += 4; } else a += *reg32(c, base);
+    } else if (rm == 5 && mod == 0) { a = *(const uint32_t *)(m + n); n += 4; }
+    else a = *reg32(c, rm);
+    if (mod == 1) { a += (int8_t)m[n]; n += 1; } else if (mod == 2) { a += *(const uint32_t *)(m + n); n += 4; }
+    *ea = a; return n;
+}
+
 /* Software interrupts the game makes. Return 1 when handled (the caller steps over the INT). */
 static int dos_int(uint8_t n, CONTEXT *c)
 {
@@ -242,10 +412,32 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x4C: LOG("program exit, code %lu\n", c->Eax & 0xFF); ExitProcess(c->Eax & 0xFF);
         default: return dos21(c);
         }
+    } else if (n == 0x33) {                                              /* mouse driver */
+        if (ax == 0x0000) { SET_AX(c, 0xFFFF); c->Ebx = (c->Ebx & ~0xFFFFu) | 2; return 1; }   /* installed, 2 buttons */
+        return 1;                                                        /* everything else: accept, no effect yet */
+    } else if (n == 0x10) {                                              /* video BIOS, called from protected mode */
+        if (ah == 0x4F) {
+            unsigned fn = ax & 0xFF;
+            if (fn == 0x02) { LOG("  VBE 4F02 set mode %lx\n", c->Ebx & 0x7FFF); g_cur_mode = c->Ebx & 0x7FFF; SET_AX(c, 0x004F); return 1; }
+            if (fn == 0x05) { SET_AX(c, 0x004F); return 1; }             /* window position: bank switch (display not wired yet) */
+        }
+        if (ax == 0x0003 || ah == 0x00) { LOG("  INT 10h set video mode %02lx\n", c->Eax & 0xFF); return 1; }
+        if (ah == 0x0F) { SET_AX(c, 0x5003); c->Ebx &= 0xFFFF00FF; return 1; }   /* get video mode: 80 cols, mode 3 */
     } else if (n == 0x31) {                                              /* DPMI */
         switch (ax) {
         case 0x0006: c->Ecx = 0; c->Edx = 0; CF_CLEAR(c); return 1;     /* segment base: flat, 0 */
         case 0x0007: case 0x0008: case 0x0009: CF_CLEAR(c); return 1;   /* set base/limit/rights: flat model, ignore */
+        case 0x0100: {                                                   /* allocate DOS memory: BX paragraphs */
+            uint32_t a = pool_alloc((c->Ebx & 0xFFFF) * 16);
+            if (!a || g_nfake >= 16) { CF_SET(c); SET_AX(c, 8); c->Ebx = (POOL_END - g_pool_top) / 16; return 1; }
+            g_fake_base[g_nfake] = a;
+            SET_AX(c, a >> 4); c->Edx = FAKE_SEL_BASE + 8 * g_nfake++; CF_CLEAR(c);
+            LOG("  DOS memory block %lu paragraphs at 0x%x (segment %04x, fake selector %04lx)\n", c->Ebx & 0xFFFF, a, a >> 4, c->Edx);
+            return 1;
+        }
+        case 0x0101: CF_CLEAR(c); return 1;                                    /* free DOS memory (pool is never reused) */
+        case 0x0300: return dpmi_rm_int(c);                                    /* simulate real-mode interrupt */
+        case 0x0000: LOG("  DPMI allocate LDT descriptor: refused (no LDT in 32-bit Windows processes)\n"); CF_SET(c); SET_AX(c, 0x8011); return 1;
         case 0x0001: CF_CLEAR(c); return 1;                                    /* free descriptor */
         case 0x0200: c->Ecx = 0xF000; c->Edx = 0xFEA5; CF_CLEAR(c); return 1;  /* get real-mode vector: fake BIOS entry */
         case 0x0201: CF_CLEAR(c); return 1;                                    /* set real-mode vector: ignored */
@@ -295,7 +487,33 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             LOG("INT %02Xh at %s+0x%x  AX=%04lX BX=%08lX CX=%08lX DX=%08lX\n", n, reg, off, c->Eax & 0xFFFF, c->Ebx, c->Ecx, c->Edx);
         if (dos_int(n, c)) { c->Eip += k + 2; return EXCEPTION_CONTINUE_EXECUTION; }
         LOG("stopping at first unhandled interrupt (INT %02Xh AX=%04lX)\n", n, c->Eax & 0xFFFF);
+        LOG("timer: %u ticks delivered to the game's INT 08h handler, %u skipped (PIT divisor %u)\n", g_ticks_delivered, g_ticks_skipped, (unsigned)g_pit_div);
         ExitProcess(10);
+    }
+    {   /* mov sreg, r/m (8E /r) with an invented selector: remember its base instead of loading it */
+        int j = 0; while (ip[j] == 0x66 || ip[j] == 0x67) j++;
+        if (ip[j] == 0x8E && (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_PRIV_INSTRUCTION)) {
+            const uint8_t *m = ip + j + 1; int sreg = (m[0] >> 3) & 7; uint32_t v = 0, ea; int len = modrm_ea(m, c, &ea);
+            if (len < 0) v = *reg32(c, m[0] & 7) & 0xFFFF; else { v = *(const uint16_t *)(uintptr_t)ea; }
+            int ilen = j + 1 + (len < 0 ? 1 : len);
+            if (v >= FAKE_SEL_BASE && v < FAKE_SEL_BASE + 8 * 16 && sreg < 6) {
+                g_vseg[sreg] = g_fake_base[(v - FAKE_SEL_BASE) / 8];
+                c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (sreg < 6 && v) { LOG("mov sreg%d, %04x: selector not supported\n", sreg, v); }
+        }
+    }
+    {   /* IN / OUT */
+        int j = 0, w16 = 0; while (ip[j] == 0x66 || ip[j] == 0x67) { if (ip[j] == 0x66) w16 = 1; j++; }
+        uint8_t o = ip[j];
+        if ((o >= 0xE4 && o <= 0xE7) || (o >= 0xEC && o <= 0xEF)) {
+            int imm = o < 0xE8, in = (o == 0xE4 || o == 0xE5 || o == 0xEC || o == 0xED), wide = (o & 1);
+            unsigned port = imm ? ip[j + 1] : (c->Edx & 0xFFFF); int size = wide ? (w16 ? 2 : 4) : 1;
+            if (in) { uint32_t v = io_in(port, size);
+                      if (size == 1) c->Eax = (c->Eax & ~0xFFu) | (v & 0xFF); else if (size == 2) c->Eax = (c->Eax & ~0xFFFFu) | (v & 0xFFFF); else c->Eax = v; }
+            else io_out(port, size, size == 1 ? (c->Eax & 0xFF) : size == 2 ? (c->Eax & 0xFFFF) : c->Eax);
+            c->Eip += j + 1 + (imm ? 1 : 0); return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
         ep->ExceptionRecord->ExceptionInformation[1] < 0x10000) {
@@ -306,11 +524,13 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
                ip[j] == 0x64 || ip[j] == 0x65) { if (ip[j] == 0x26) es = 1; j++; }
         int op = (ip[j] == 0x0F) ? j + 2 : j + 1;
         uint8_t modrm = ip[op];
-        if ((modrm & 0xC7) == 0x05) {
-            uint32_t *disp = (uint32_t *)(uintptr_t)(c->Eip + op + 1);
+        int moffs = (ip[j] >= 0xA0 && ip[j] <= 0xA3);                    /* mov al/eax <-> [moffs32]: disp32 follows the opcode, no ModRM */
+        if (moffs || (modrm & 0xC7) == 0x05) {
+            uint32_t *disp = (uint32_t *)(uintptr_t)(c->Eip + (moffs ? j + 1 : op + 1));
             if (es && *disp < 0x1000) {
-                LOG("patch: ES:[0x%lx] -> PSP block at obj1+0x%x\n", (unsigned long)*disp, off);
-                *disp += (uint32_t)(uintptr_t)g_psp;
+                uint32_t base = g_vseg[0] ? g_vseg[0] : (uint32_t)(uintptr_t)g_psp;
+                LOG("patch: ES:[0x%lx] -> %s block at obj1+0x%x\n", (unsigned long)*disp, g_vseg[0] ? "DOS-memory" : "PSP", off);
+                *disp += base;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if (*disp >= 0x400 && *disp < 0x500) {              /* BIOS data area (keyboard flags, timer ticks...) */
@@ -342,6 +562,11 @@ int main(int argc, char **argv)
         if (a) VirtualFree(a, 0, MEM_RELEASE);
         if (b) VirtualFree(b, 0, MEM_RELEASE);
         if (!a || !b) {
+            if (getenv("STTNG_HOST_DEBUG")) {
+                MEMORY_BASIC_INFORMATION m; uintptr_t p = 0x10000;
+                fprintf(stderr, "a=%p b=%p; module base %p\n", a, b, GetModuleHandleA(NULL));
+                while (p < 0x280000 && VirtualQuery((void *)p, &m, sizeof m)) { fprintf(stderr, "  %08lx +%08lx state %lx\n", (unsigned long)m.BaseAddress, (unsigned long)m.RegionSize, m.State); p = (uintptr_t)m.BaseAddress + m.RegionSize; }
+            }
             char tries[16]; DWORD n = GetEnvironmentVariableA("STTNG_HOST_TRY", tries, sizeof tries) ? (DWORD)atoi(tries) : 0;
             if (n >= 30) { fprintf(stderr, "address ranges 0x10000-0x273000 are taken in every attempt\n"); return 90; }
             snprintf(tries, sizeof tries, "%lu", n + 1); SetEnvironmentVariableA("STTNG_HOST_TRY", tries);
@@ -396,6 +621,7 @@ int main(int argc, char **argv)
         p[0] = 0xE9; *(uint32_t *)(p + 1) = (uint32_t)(uintptr_t)stub - (site + 5); p[5] = 0x90; p[6] = 0x90;
     }
     AddVectoredExceptionHandler(1, veh);
+    start_timer();
     __asm__ volatile ("movl %0, %%esp\n\txorl %%ebp, %%ebp\n\tjmp *%1" :: "r"(stack), "r"(entry) : "memory");
     return 0;
 }
