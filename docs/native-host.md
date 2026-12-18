@@ -227,3 +227,20 @@ needs interpolation between game frames (next), since the game redraws at its ow
 ### Next
 1. Playability pass: sound is off, movies (`PLAYER.OVL`) untested, save/load, window scaling/aspect.
 2. Interpolated presentation / widescreen side panels.
+
+## Milestone 8 result: sound
+
+The HMI "SOS" sound library is compiled into the game and talks to a 16-bit `HMIDRV.386` driver, which cannot run in a Windows
+process. The host leaves the INI at `Audio=SB16`, overwrites the library's entry points with `INT 2Bh; RET` and answers them itself
+(`hmi_call`): InitSystem/InitDriver/etc. succeed, `StartSample` (struct: +0 data, +8 length in bytes, +0x14 volume, +0x1c
+buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample`, `SampleDone`, `GetPosition`, `SetVolume`.
+
+- All audio is 16-bit mono PCM at 22050 Hz (the rate the game asks the driver for). The audio thread mixes 32 voices to
+  44.1 kHz stereo and plays through `waveOut`; with no device it still advances the voices in real time.
+- Music streams through two 64 KB buffers: a voice with a callback plays buffer A, buffer B is queued with ContinueSample; when
+  a buffer ends the audio thread queues `callback(driver, 0|1, slot)`, which `deliver_pending` runs on the game thread through a
+  stub (far call, game callback ends in RETF), and the game refills and queues the finished buffer.
+- InitDriver also returns a far "service" entry the game calls every frame; it points at a RETF.
+- Checked headlessly with `STTNG_HOST_WAV=<file>` (the mix is written as a WAV): the intro music and effects are smooth,
+  low-frequency-dominated signals (not noise), 60 s with no fault. `STTNG_HOST_NOSOUND=1` falls back to `Audio=None`.
+- Not verified by ear. Untested: save/load, movies (`PLAYER.OVL`), MIDI music (if any), per-sample pan.

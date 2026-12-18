@@ -8,6 +8,7 @@
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -146,6 +147,7 @@ static int apply_fixups(void)
 }
 
 /* ---- trapping DOS interrupts and port I/O ---- */
+static int g_sound;            /* on unless STTNG_HOST_NOSOUND: replace the HMI library, else run with Audio=None */
 static uint8_t *g_code_snap;   /* copy of object 1 as loaded, for diagnosing overwritten code */
 static const char *region_of(uint32_t a, uint32_t *off)
 {
@@ -322,6 +324,77 @@ static volatile uint32_t g_mpend;                      /* pending callback event
 static uint32_t g_mcb, g_mcb_mask;                     /* INT 33h AX=000Ch: user callback and call mask */
 static volatile uint32_t g_mcount[2][2], g_mpos[2][2][2];   /* [press|release][button] event counts and positions (AX=5, AX=6) */
 static void key_push(uint8_t sc) { unsigned t = g_kq_tail; if (((t + 1) & 127) != g_kq_head) { g_kq[t] = sc; g_kq_tail = (t + 1) & 127; } }
+
+/* ---- Sound engine: voices mixed on an audio thread, played through waveOut ----
+ * Everything the game plays is 16-bit mono PCM at the driver rate it asked for (22050 Hz). Voices with a refill callback are the
+ * game's streaming buffers (music): when playback crosses the middle of the buffer or wraps, the game's callback has to run on
+ * the game thread, so the audio thread queues the event and deliver_pending() runs it. */
+#define SND_VOICES 32
+#define SND_RATE   22050
+static struct Voice {
+    volatile int active; const int16_t *data; uint32_t len;     /* len in bytes */
+    volatile uint64_t pos;                                      /* 16.16 fixed-point position in samples */
+    int vol; uint32_t cb;                                       /* volume 0..0x7fff; buffer-finished callback (0 = none: one-shot) */
+    const int16_t *ndata[2]; uint32_t nlen[2]; int nn;          /* buffers queued behind the current one (ContinueSample) */
+    int toggle, starved;
+} g_voice[SND_VOICES];
+static volatile uint32_t g_sq[64][2]; static volatile unsigned g_sq_head, g_sq_tail;      /* pending (slot, source) callbacks */
+static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
+static uint8_t *g_snd_entry;
+static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if (((t + 1) & 63) != g_sq_head) { g_sq[t][0] = slot; g_sq[t][1] = src; g_sq_tail = (t + 1) & 63; } }
+
+/* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
+static void snd_mix(int16_t *out, int frames)
+{
+    for (int f = 0; f < frames; f++) {
+        int acc = 0;
+        for (int v = 0; v < SND_VOICES; v++) {
+            struct Voice *s = &g_voice[v]; if (!s->active) continue;
+            uint32_t n = s->len / 2; uint32_t ip = (uint32_t)(s->pos >> 16);
+            if (s->starved || ip >= n) {                      /* the current buffer is finished */
+                if (!s->starved) { if (s->cb) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; }
+                if (s->nn > 0) { s->data = s->ndata[0]; s->len = s->nlen[0]; s->ndata[0] = s->ndata[1]; s->nlen[0] = s->nlen[1]; s->nn--;
+                                 s->pos = 0; s->starved = 0; n = s->len / 2; ip = 0; }
+                else if (s->cb) continue;                    /* streaming voice waiting for its next buffer: silence */
+                else { s->active = 0; continue; }
+            }
+            int32_t a = s->data[ip], b = ip + 1 < n ? s->data[ip + 1] : a; uint32_t fr = (uint32_t)(s->pos & 0xFFFF);
+            int32_t smp = a + (int32_t)(((int64_t)(b - a) * fr) >> 16);
+            acc += (int)((int64_t)smp * s->vol >> 15);
+            uint64_t np = s->pos + (0x10000ull / 2);          /* 22050 -> 44100: half a source sample per output frame */
+            s->pos = np;
+        }
+        if (acc > 32767) acc = 32767; else if (acc < -32768) acc = -32768;
+        out[2 * f] = out[2 * f + 1] = (int16_t)acc;
+    }
+}
+static DWORD WINAPI snd_thread(LPVOID unused)
+{
+    (void)unused;
+    enum { NBUF = 4, FRAMES = 1024 };
+    static int16_t bufs[NBUF][FRAMES * 2]; WAVEHDR hdr[NBUF]; HWAVEOUT wo = NULL;
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
+    const char *wavpath = getenv("STTNG_HOST_WAV"); FILE *wav = wavpath ? fopen(wavpath, "wb") : NULL; uint32_t wavbytes = 0;
+    if (wav) { uint8_t h[44] = { 'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,0x44,0xAC,0,0,0x10,0xB1,2,0,4,0,16,0,'d','a','t','a' }; fwrite(h, 1, 44, wav); }
+    MMRESULT mr = waveOutOpen(&wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+    if (mr != MMSYSERR_NOERROR) { LOG("sound: no audio device (waveOutOpen %u)%s\n", mr, wav ? ", writing the WAV only" : ""); wo = NULL; }
+    memset(hdr, 0, sizeof hdr);
+    for (int i = 0; wo && i < NBUF; i++) { hdr[i].lpData = (LPSTR)bufs[i]; hdr[i].dwBufferLength = FRAMES * 4; waveOutPrepareHeader(wo, &hdr[i], sizeof hdr[i]); hdr[i].dwFlags |= WHDR_DONE; }
+    LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0); double owed = 0;
+    for (;;) {
+        if (wo) {
+            int did = 0;
+            for (int i = 0; i < NBUF; i++) if (hdr[i].dwFlags & WHDR_DONE) { snd_mix(bufs[i], FRAMES); hdr[i].dwFlags &= ~WHDR_DONE;
+                if (wav) { fwrite(bufs[i], 4, FRAMES, wav); wavbytes += FRAMES * 4; } waveOutWrite(wo, &hdr[i], sizeof hdr[i]); did = 1; }
+            if (!did) Sleep(4);
+        } else {                                          /* no device: still advance the voices in real time so the game's streaming keeps working */
+            QueryPerformanceCounter(&q1); owed += (double)(q1.QuadPart - q0.QuadPart) / fq.QuadPart * 44100; q0 = q1;
+            while (owed >= FRAMES) { static int16_t tmp[FRAMES * 2]; snd_mix(tmp, FRAMES); owed -= FRAMES; if (wav) { fwrite(tmp, 4, FRAMES, wav); wavbytes += FRAMES * 4; } }
+            Sleep(5);
+        }
+        if (wav && (wavbytes & 0xFFFF) < 4096) { long p = ftell(wav); uint32_t a = wavbytes + 36; fseek(wav, 4, SEEK_SET); fwrite(&a, 4, 1, wav); fseek(wav, 40, SEEK_SET); fwrite(&wavbytes, 4, 1, wav); fseek(wav, p, SEEK_SET); fflush(wav); }
+    }
+}
 
 /* ---- Display: banked VGA window -> Win32 window ----
  * The game draws through one 64 KB window at 0xA0000 and moves it with VBE 4F05h. We keep a full frame buffer; on a bank change
@@ -530,7 +603,7 @@ static LONGLONG g_qpf;
 
 static int pending_any(void)
 {
-    return g_pend_tick || (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) || (g_mpend && g_mcb);
+    return g_pend_tick || (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) || (g_mpend && g_mcb) || g_sq_head != g_sq_tail;
 }
 /* Called with the exception context of the game thread: if an interrupt is due, set the context up to run its handler. */
 static void deliver_pending(CONTEXT *c)
@@ -543,6 +616,10 @@ static void deliver_pending(CONTEXT *c)
         uint32_t m = g_mpend & g_mcb_mask; g_mpend = 0;
         if (m) { g_cb_ax = m; g_cb_bx = g_mb; g_cb_cx = g_mx; g_cb_dx = g_my; entry = g_cb_entry; handler = g_mcb;
                  static int nlog; if (nlog++ < 10) LOG("mouse callback: mask %x buttons %x at %u,%u -> %08x\n", m, g_mb, g_mx, g_my, handler); }
+    }
+    if (!entry && g_sq_head != g_sq_tail) {                                  /* streaming-buffer refill callback of the sound driver */
+        unsigned h = g_sq_head; uint32_t slot = g_sq[h][0], src = g_sq[h][1]; g_sq_head = (h + 1) & 63;
+        if (slot < SND_VOICES && g_voice[slot].cb) { g_sc_a0 = 0; g_sc_a1 = src; g_sc_a2 = slot; entry = g_snd_entry; handler = g_voice[slot].cb; }
     }
     if (!entry && g_pend_tick) {
         LARGE_INTEGER q; QueryPerformanceCounter(&q);
@@ -616,6 +693,17 @@ static void start_timer(void)
         s[n++] = 0xFF; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_handler; n += 4;
         s[n++] = 0x61; s[n++] = 0xCF;                                                    /* popad ; iretd -> HLT trampoline */
     }
+    {   /* sound callback stub: callback(driver, source, sample) is a far function that ends in RETF */
+        uint8_t *s = g_snd_entry = page + 128; int n = 0;
+        s[n++] = 0xC6; s[n++] = 0x05; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_started; n += 4; s[n++] = 1;
+        s[n++] = 0x60;                                                                   /* pushad */
+        const volatile uint32_t *args[3] = { &g_sc_a2, &g_sc_a1, &g_sc_a0 };
+        for (int i = 0; i < 3; i++) { s[n++] = 0xFF; s[n++] = 0x35; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)args[i]; n += 4; }   /* push dword [..] */
+        s[n++] = 0x0E;                                                                   /* push cs */
+        s[n++] = 0xFF; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_handler; n += 4;
+        s[n++] = 0x83; s[n++] = 0xC4; s[n++] = 0x0C;                                     /* add esp,12 */
+        s[n++] = 0x61; s[n++] = 0xCF;                                                    /* popad ; iretd */
+    }
     for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
     if (getenv("STTNG_HOST_NOTIMER")) { LOG("timer thread disabled (STTNG_HOST_NOTIMER)\n"); return; }
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -643,6 +731,49 @@ static int modrm_ea(const uint8_t *m, CONTEXT *c, uint32_t *ea)
     *ea = a; return n;
 }
 
+/* ---- Sound: host replacements for the HMI SOS library functions compiled into the game ----
+ * The game's own code (sounds.cpp) decodes ADPCM and calls the SOS library, which would talk to a 16-bit .386 driver. Each library
+ * entry point is overwritten with "INT 2Bh; RET" and answered here. Arguments are cdecl-style on the stack ([esp] = return). */
+static const struct { uint32_t off; const char *name; } g_hmi[] = {
+    { 0xa5d81, "InitSystem" }, { 0xa5ded, "a5ded" }, { 0xa5e19, "InitDriver" }, { 0xa6b9f, "a6b9f" }, { 0xa5a2d, "a5a2d" },
+    { 0xa5bd7, "a5bd7" }, { 0xa66d2, "a66d2" }, { 0xa5167, "GetPosition" }, { 0xa5231, "SetVolume" }, { 0xa6c6f, "SampleDone" },
+    { 0xa3dc0, "StopSample" }, { 0xa37ac, "StartSample" }, { 0xa5577, "a5577" }, { 0xa3e6d, "ContinueSample" },
+};
+static int hmi_call(CONTEXT *c)
+{
+    uint32_t site = c->Eip - (uint32_t)g_obj[0].base; const char *nm = "?";
+    for (unsigned i = 0; i < sizeof g_hmi / sizeof *g_hmi; i++) if (g_hmi[i].off == site) nm = g_hmi[i].name;
+    const uint32_t *a = (const uint32_t *)(uintptr_t)c->Esp;
+    static int n; if (n++ < 60) LOG("HMI %s(%x, %x, %x, %x, %x, %x)\n", nm, a[1], a[2], a[3], a[4], a[5], a[6]);
+    if (!strcmp(nm, "StartSample")) {                 /* a[2] -> sample struct: +0 data, +8 length in bytes, +0x14 volume, +0x1c refill callback */
+        const uint8_t *st = (const uint8_t *)(uintptr_t)a[2];
+        uint32_t data = *(const uint32_t *)st, len = *(const uint32_t *)(st + 8), vol = *(const uint32_t *)(st + 0x14), cb = *(const uint32_t *)(st + 0x1c);
+        int slot = -1; for (int i = 0; i < SND_VOICES; i++) if (!g_voice[i].active) { slot = i; break; }
+        static int nl; if (nl++ < 40) LOG("  StartSample: data %08x len %u vol %x cb %08x flags %x -> slot %d\n", data, len, vol, cb, *(const uint32_t *)(st + 0x28), slot);
+        if (slot < 0 || len < 4) { c->Eax = slot < 0 ? 0xFFFFFFFFu : 0; return 1; }
+        struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
+        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->active = 1;
+        c->Eax = slot; return 1;
+    }
+    if (!strcmp(nm, "ContinueSample")) {              /* a[2] = slot, a[3] -> new sample struct: replace the buffer that is playing */
+        const uint8_t *st = (const uint8_t *)(uintptr_t)a[3]; uint32_t slot = a[2];
+        if (slot < SND_VOICES) { struct Voice *v = &g_voice[slot]; uint32_t len = *(const uint32_t *)(st + 8);
+            static int nl2; if (nl2++ < 20) LOG("  ContinueSample slot %u: data %08x len %u\n", slot, *(const uint32_t *)st, len);
+            const int16_t *d = (const int16_t *)(uintptr_t)*(const uint32_t *)st;
+            if (v->nn < 2) { v->ndata[v->nn] = d; v->nlen[v->nn] = len; v->nn++; } }
+        c->Eax = 0; return 1; }
+    if (!strcmp(nm, "StopSample"))  { if (a[2] < SND_VOICES) g_voice[a[2]].active = 0; c->Eax = 0; return 1; }
+    if (!strcmp(nm, "SampleDone"))  { c->Eax = a[2] >= SND_VOICES ? 0xA : !g_voice[a[2]].active; return 1; }
+    if (!strcmp(nm, "GetPosition")) { c->Eax = a[2] < SND_VOICES && g_voice[a[2]].active ? (uint32_t)((g_voice[a[2]].pos >> 16) * 2) : 0; return 1; }
+    if (!strcmp(nm, "SetVolume"))   { if (a[2] < SND_VOICES) g_voice[a[2]].vol = a[3] > 0x7fff ? 0x7fff : (int)a[3]; c->Eax = 0; return 1; }
+    if (!strcmp(nm, "InitDriver")) {      /* the game keeps a far "service" entry from the driver and calls it every frame: give it a RETF */
+        static uint8_t *stub; if (!stub) { stub = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE); stub[0] = 0xCB; }
+        uint8_t *S = (uint8_t *)(uintptr_t)a[4]; *(uint32_t *)(S + 0x1c) = (uint32_t)(uintptr_t)stub; *(uint16_t *)(S + 0x20) = (uint16_t)c->SegCs;
+        c->Eax = 0; return 1;
+    }
+    c->Eax = 0; return 1;
+}
+
 /* Software interrupts the game makes. Return 1 when handled (the caller steps over the INT). */
 static int dos_int(uint8_t n, CONTEXT *c)
 {
@@ -654,6 +785,8 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x4C: LOG("program exit, code %lu\n", c->Eax & 0xFF); ExitProcess(c->Eax & 0xFF);
         default: return dos21(c);
         }
+    } else if (n == 0x2B) {                                              /* HMI library replacement */
+        return hmi_call(c);
     } else if (n == 0x2A) {                                              /* (was INT 29h) print the character in AL */
         static char line[256]; static int len;
         char ch = (char)(c->Eax & 0xFF);
@@ -946,7 +1079,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     static struct { DWORD code, eip, esp, fl, exaddr, nest; } ring[32]; static unsigned rn; static volatile LONG depth;
     { unsigned i = rn++ & 31; ring[i].code = ep->ExceptionRecord->ExceptionCode; ring[i].eip = c->Eip; ring[i].esp = c->Esp; ring[i].fl = c->EFlags;
       ring[i].exaddr = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress; ring[i].nest = depth; }
-    if (ep->ExceptionRecord->ExceptionCode == 0xC0000029) {
+    if (ep->ExceptionRecord->ExceptionCode == 0xC0000029 || (c->Eip < 0x1000 && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)) {
+        LOG("  jump to null: esp=%08lx stack: %08lx %08lx %08lx %08lx\n", c->Esp, ((DWORD *)(uintptr_t)c->Esp)[0], ((DWORD *)(uintptr_t)c->Esp)[1], ((DWORD *)(uintptr_t)c->Esp)[2], ((DWORD *)(uintptr_t)c->Esp)[3]);
         for (unsigned k = 0; k < 32; k++) { unsigned i = (rn + k) & 31; LOG("  exc[%u] code=%08lx eip=%08lx esp=%08lx fl=%08lx addr=%08lx depth=%lu\n", k, ring[i].code, ring[i].eip, ring[i].esp, ring[i].fl, ring[i].exaddr, ring[i].nest); }
     }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && !g_watch_rearm) {
@@ -993,6 +1127,7 @@ int main(int argc, char **argv)
         }
     }
     g_log = fopen("host.log", "w");
+    g_sound = getenv("STTNG_HOST_NOSOUND") == NULL;
     _set_invalid_parameter_handler(bad_param);
     if (!VirtualAlloc((void *)POOL_BASE, POOL_END - POOL_BASE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
         !VirtualAlloc((void *)VIDEO_BASE, VIDEO_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) { LOG("cannot map the DOS pool / video window\n"); return 4; }
@@ -1003,7 +1138,7 @@ int main(int argc, char **argv)
             char line[256];
             while (fgets(line, sizeof line, in)) {
                 const char *nl = strstr(line, "\r\n") ? "\r\n" : "\n";
-                if (_strnicmp(line, "Audio=", 6) == 0) fprintf(out, "Audio=None%s", nl);
+                if (!g_sound && _strnicmp(line, "Audio=", 6) == 0) fprintf(out, "Audio=None%s", nl);
                 else if (_strnicmp(line, "UniVESA=", 8) == 0) fprintf(out, "UniVESA=OFF%s", nl);
                 else fputs(line, out);
             }
@@ -1032,6 +1167,9 @@ int main(int argc, char **argv)
             if (p[0] == 0xCD && p[1] == 0x29) p[1] = 0x2A; else LOG("warning: expected INT 29h at obj1+0x%x\n", sites[i]);
         }
     }
+    if (g_sound) CreateThread(NULL, 0, snd_thread, NULL, 0, NULL);
+    if (g_sound) for (unsigned i = 0; i < sizeof g_hmi / sizeof *g_hmi; i++) {   /* HMI library entry points -> INT 2Bh; RET */
+        uint8_t *p = (uint8_t *)(uintptr_t)(g_obj[0].base + g_hmi[i].off); p[0] = 0xCD; p[1] = 0x2B; p[2] = 0xC3; }
     g_code_snap = malloc(g_obj[0].vsize);
     if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);
     if (getenv("STTNG_HOST_DUMP")) {            /* write the relocated objects for offline analysis, then stop */
