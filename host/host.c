@@ -208,8 +208,16 @@ static int dos21(CONTEXT *c)
     case 0x3B: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx;
         if (host_path(d, hp, sizeof hp) || GetFileAttributesA(hp) == INVALID_FILE_ATTRIBUTES) { CF_SET(c); SET_AX(c, 3); return 1; }
         if (d[0] == '\\' ) snprintf(g_cwd, sizeof g_cwd, "%s", d); CF_CLEAR(c); return 1; }
+    case 0x3C: case 0x5B: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx;   /* create / create new */
+        if (host_path(d, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
+        HANDLE h = CreateFileA(hp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, ah == 0x5B ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        LOG("  create \"%s\" -> %s\n", d, h == INVALID_HANDLE_VALUE ? "failed" : "ok");
+        if (h == INVALID_HANDLE_VALUE) { CF_SET(c); SET_AX(c, GetLastError() == ERROR_FILE_EXISTS ? 80 : 3); return 1; }
+        SET_AX(c, new_handle(h)); CF_CLEAR(c); return 1; }
     case 0x3D: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx; unsigned mode = c->Eax & 7;
         if (host_path(d, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
+        if (getenv("STTNG_HOST_NOSAVE") && strstr(hp, "avegame.")) {   /* test hook: pretend there is no saved game (new game, intro movies) */
+            LOG("  open \"%s\" -> hidden (STTNG_HOST_NOSAVE)\n", d); CF_SET(c); SET_AX(c, 2); return 1; }
         if (strstr(hp, "HMI") || strstr(hp, "hmi")) {            /* HMI .386 drivers run in their own segments: not loadable here */
             const char *base = strrchr(hp, '\\'); base = base ? base + 1 : hp;
             if (_strnicmp(base, "hmidrv", 6) == 0 || _strnicmp(base, "hmidet", 6) == 0) {
@@ -341,6 +349,8 @@ static struct Voice {
 static volatile uint32_t g_sq[64][2]; static volatile unsigned g_sq_head, g_sq_tail;      /* pending (slot, source) callbacks */
 static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
 static uint8_t *g_snd_entry;
+static volatile uint32_t g_call_fn, g_call_arg, g_call_pend;    /* test hook: run a game function (obj1 offset) on the game thread */
+static uint8_t *g_call_entry;
 static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if (((t + 1) & 63) != g_sq_head) { g_sq[t][0] = slot; g_sq[t][1] = src; g_sq_tail = (t + 1) & 63; } }
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
@@ -450,6 +460,7 @@ static void input_script(void)
         if (GetTickCount() - t0 < ms) break;
         sp += n;
         if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
+        else if (kind == 'c') { unsigned fn = 0, arg = 0; sscanf(sp, "%x:%x%n", &fn, &arg, &n); g_call_fn = g_obj[0].base + fn; g_call_arg = g_obj[1].base + arg; g_call_pend = 1; }
         else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); input_mouse(a, b, c2); }
         sp += n; if (*sp == ';') sp++;
         LOG("script input: %c at %ums\n", kind, ms);
@@ -603,7 +614,7 @@ static LONGLONG g_qpf;
 
 static int pending_any(void)
 {
-    return g_pend_tick || (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) || (g_mpend && g_mcb) || g_sq_head != g_sq_tail;
+    return g_pend_tick || (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) || (g_mpend && g_mcb) || g_sq_head != g_sq_tail || g_call_pend;
 }
 /* Called with the exception context of the game thread: if an interrupt is due, set the context up to run its handler. */
 static void deliver_pending(CONTEXT *c)
@@ -617,6 +628,10 @@ static void deliver_pending(CONTEXT *c)
         if (m) { g_cb_ax = m; g_cb_bx = g_mb; g_cb_cx = g_mx; g_cb_dx = g_my; entry = g_cb_entry; handler = g_mcb;
                  static int nlog; if (nlog++ < 10) LOG("mouse callback: mask %x buttons %x at %u,%u -> %08x\n", m, g_mb, g_mx, g_my, handler); }
     }
+    if (!entry && g_call_pend) { g_call_pend = 0; entry = g_call_entry; handler = g_call_fn; LOG("test hook: calling game function %08x(%08x)\n", g_call_fn, g_call_arg);
+        { uint32_t cnt = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9a62c), tab = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9a630);
+          LOG("  movie table: %u entries at %08x\n", cnt, tab);
+          for (uint32_t i = 0; i < cnt && i < 8 && tab > 0x10000; i++) { uint32_t np = *(uint32_t *)(uintptr_t)(tab + i * 16 + 4); LOG("   [%u] name %08x \"%.20s\" flag %u\n", i, np, np > 0x10000 ? (const char *)(uintptr_t)np : "", ((uint8_t *)(uintptr_t)tab)[i * 16 + 12]); } } }
     if (!entry && g_sq_head != g_sq_tail) {                                  /* streaming-buffer refill callback of the sound driver */
         unsigned h = g_sq_head; uint32_t slot = g_sq[h][0], src = g_sq[h][1]; g_sq_head = (h + 1) & 63;
         if (slot < SND_VOICES && g_voice[slot].cb) { g_sc_a0 = 0; g_sc_a1 = src; g_sc_a2 = slot; entry = g_snd_entry; handler = g_voice[slot].cb; }
@@ -703,6 +718,15 @@ static void start_timer(void)
         s[n++] = 0xFF; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_handler; n += 4;
         s[n++] = 0x83; s[n++] = 0xC4; s[n++] = 0x0C;                                     /* add esp,12 */
         s[n++] = 0x61; s[n++] = 0xCF;                                                    /* popad ; iretd */
+    }
+    {   /* test hook stub: fn(arg) with a cdecl stack argument and a near return */
+        uint8_t *s = g_call_entry = page + 192; int n = 0;
+        s[n++] = 0xC6; s[n++] = 0x05; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_started; n += 4; s[n++] = 1;
+        s[n++] = 0x60;
+        s[n++] = 0xFF; s[n++] = 0x35; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_call_arg; n += 4;
+        s[n++] = 0xFF; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_handler; n += 4;
+        s[n++] = 0x83; s[n++] = 0xC4; s[n++] = 0x04;
+        s[n++] = 0x61; s[n++] = 0xCF;
     }
     for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
     if (getenv("STTNG_HOST_NOTIMER")) { LOG("timer thread disabled (STTNG_HOST_NOTIMER)\n"); return; }

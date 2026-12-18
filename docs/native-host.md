@@ -244,3 +244,14 @@ buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample
 - Checked headlessly with `STTNG_HOST_WAV=<file>` (the mix is written as a WAV): the intro music and effects are smooth,
   low-frequency-dominated signals (not noise), 60 s with no fault. `STTNG_HOST_NOSOUND=1` falls back to `Audio=None`.
 - Not verified by ear. Untested: save/load, movies (`PLAYER.OVL`), MIDI music (if any), per-sample pan.
+
+## Milestone 9 (in progress): movies
+
+- Added DOS create-file (INT 21h AH=3Ch/5Bh); the game creates `savegame.0` on start.
+- Test hooks: `STTNG_HOST_NOSAVE=1` (hide saved games), script event `ms:c:<obj1 func offset hex>:<obj2 arg offset hex>` calls a
+  game function on the game thread (e.g. `c:9998:0` loads movie.map, `c:a1c6:8a3` plays "teaser.fvf").
+- Findings: the game plays `.FVF` files itself (`movie.cpp`, no PLAYER.OVL exec found in the code); `movie.map` lives inside
+  `STTNG.ZIP`; the movie table has 27 entries (teaser, title, shiptour, warpout1-5, ...). The intro movies are not played on a
+  normal start; they are triggered by game events (arrivals, warp). Calling the play function (obj1+0xa1c6) switches to mode 111,
+  allocates 8 x 64 KB frame buffers and returns to mode 101 within about a second: the movie does not actually play yet. Cause not
+  found; the next step is to trace the FVF open/read path (INT 21h/31h) during a real in-game trigger such as engaging warp.
