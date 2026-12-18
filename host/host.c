@@ -1519,9 +1519,13 @@ static int dos_int(uint8_t n, CONTEXT *c)
             uint32_t size = (c->Ebx << 16) | (c->Ecx & 0xFFFF);
             { static int winit; if (!winit) { winit = 1; const char *e = getenv("STTNG_HOST_WATCH"); if (e) g_watch = strtoul(e, NULL, 16); } }
             /* deterministic addresses (bump allocator) make runs comparable; fall back to anywhere */
-            void *p = VirtualAlloc((void *)(uintptr_t)g_dpmi_next, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (p) g_dpmi_next += (size + 0xFFFF) & ~0xFFFFu;
-            else p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            /* Back the block up to its 64 KB boundary, with at least one spare page: the game's copy routines read a few bytes
+             * past the end of a buffer (harmless under DOS, where the memory is simply there; here it crashed on the TACTICAL
+             * button, a REP MOVSD reading 3 bytes into the next, uncommitted page). */
+            uint32_t span = (size + 0x1000 + 0xFFFF) & ~0xFFFFu;
+            void *p = VirtualAlloc((void *)(uintptr_t)g_dpmi_next, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p) g_dpmi_next += span;
+            else p = VirtualAlloc(NULL, size + 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!p) { CF_SET(c); SET_AX(c, 0x8012); return 1; }
             uint32_t a = (uint32_t)(uintptr_t)p;
             LOG("  DPMI alloc %u bytes -> %08x\n", size, a);
