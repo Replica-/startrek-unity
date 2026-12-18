@@ -23,7 +23,9 @@ static LE_OBJECT g_obj[8];
 static uint32_t g_dbase;       /* base that data_pages is relative to */
 static FILE *g_log;
 static int g_traps;
-static int g_vif = 1;          /* virtual interrupt flag (CLI/STI are privileged in Windows) */
+static uint8_t g_bda[0x100];   /* stand-in for the BIOS data area at 0x400 (keyboard flags, tick counter ...) */
+static uint8_t *g_psp;        /* fake DOS PSP (256 bytes) that ES-relative reads are redirected to */
+static int g_vif = 1;         /* virtual interrupt flag (CLI/STI are privileged in Windows) */
 
 #define LOG(...) do { fprintf(stderr, __VA_ARGS__); if (g_log) { fprintf(g_log, __VA_ARGS__); fflush(g_log);} } while (0)
 
@@ -133,9 +135,101 @@ static const char *region_of(uint32_t a, uint32_t *off)
     *off = a; return "?";
 }
 
+static uint32_t g_vec[256];    /* protected-mode interrupt vectors the game installs (offsets in the flat code selector) */
+
 #define SET_AX(c, v) ((c)->Eax = ((c)->Eax & ~0xFFFFu) | ((v) & 0xFFFFu))
 #define CF_CLEAR(c)  ((c)->EFlags &= ~1u)
 #define CF_SET(c)    ((c)->EFlags |= 1u)
+
+/* ---- DOS file layer: C: = <project>\game, current directory \STTNG ---- */
+static char g_root[MAX_PATH];                 /* host path of DOS C:\ */
+static char g_cwd[128] = "\\STTNG";           /* DOS current directory on C: */
+static HANDLE g_handles[64];
+static uint8_t g_dta_default[128], *g_dta = g_dta_default;   /* DOS disk transfer area */
+
+static int host_path(const char *dos, char *out, size_t n)
+{
+    char tmp[260]; size_t i = 0; int cd = 0;
+    if (dos[0] && dos[1] == ':') {
+        char dl = dos[0] | 0x20;
+        if (dl == 'd') cd = 1; else if (dl != 'c') return -1;        /* C: = game\, D: = extracted CD */
+        dos += 2;
+    }
+    if (dos[0] == '\\' || dos[0] == '/') snprintf(tmp, sizeof tmp, "%s", dos);
+    else if (cd) snprintf(tmp, sizeof tmp, "\\%s", dos);
+    else snprintf(tmp, sizeof tmp, "%s\\%s", g_cwd, dos);
+    for (i = 0; tmp[i]; i++) if (tmp[i] == '/') tmp[i] = '\\';
+    if (cd) snprintf(out, n, "%s\\..\\cd\\data%s", g_root, tmp);
+    else snprintf(out, n, "%s%s", g_root, tmp);
+    return 0;
+}
+static int new_handle(HANDLE h) { for (int i = 5; i < 64; i++) if (!g_handles[i]) { g_handles[i] = h; return i; } return -1; }
+static HANDLE get_handle(unsigned i) { return i < 64 ? g_handles[i] : NULL; }
+
+static int dos21(CONTEXT *c)
+{
+    unsigned ah = (c->Eax >> 8) & 0xFF;
+    switch (ah) {
+    case 0x2C: { SYSTEMTIME t; GetLocalTime(&t);
+        c->Ecx = (t.wHour << 8) | t.wMinute; c->Edx = (t.wSecond << 8) | (t.wMilliseconds / 10); return 1; }
+    case 0x2A: { SYSTEMTIME t; GetLocalTime(&t);
+        c->Ecx = t.wYear; c->Edx = (t.wMonth << 8) | t.wDay; SET_AX(c, t.wDayOfWeek); return 1; }
+    case 0x25: g_vec[c->Eax & 0xFF] = c->Edx; return 1;                 /* set interrupt vector (DS:EDX) */
+    case 0x35: c->Ebx = g_vec[c->Eax & 0xFF]; return 1;                 /* get interrupt vector (ES:EBX) */
+    case 0x0E: SET_AX(c, 0x0500 | (c->Eax & 0xFF)); return 1;           /* select drive: 5 drives */
+    case 0x19: SET_AX(c, 0x0002); return 1;                             /* current drive = C: */
+    case 0x47: { char *p = (char *)(uintptr_t)c->Esi; strcpy(p, g_cwd + 1); CF_CLEAR(c); return 1; }
+    case 0x3B: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx;
+        if (host_path(d, hp, sizeof hp) || GetFileAttributesA(hp) == INVALID_FILE_ATTRIBUTES) { CF_SET(c); SET_AX(c, 3); return 1; }
+        if (d[0] == '\\' ) snprintf(g_cwd, sizeof g_cwd, "%s", d); CF_CLEAR(c); return 1; }
+    case 0x3D: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx; unsigned mode = c->Eax & 7;
+        if (host_path(d, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
+        HANDLE h = CreateFileA(hp, mode == 0 ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        LOG("  open \"%s\" -> %s\n", d, h == INVALID_HANDLE_VALUE ? "not found" : "ok");
+        if (h == INVALID_HANDLE_VALUE) { CF_SET(c); SET_AX(c, 2); return 1; }
+        int dh = new_handle(h); SET_AX(c, dh); CF_CLEAR(c); return 1; }
+    case 0x3E: { HANDLE h = get_handle(c->Ebx & 0xFFFF); if (h) { CloseHandle(h); g_handles[c->Ebx & 0xFFFF] = NULL; } CF_CLEAR(c); return 1; }
+    case 0x3F: { HANDLE h = get_handle(c->Ebx & 0xFFFF); DWORD got = 0;
+        if (!h || !ReadFile(h, (void *)(uintptr_t)c->Edx, c->Ecx, &got, NULL)) { CF_SET(c); SET_AX(c, 6); return 1; }
+        SET_AX(c, got); c->Eax &= 0xFFFF; CF_CLEAR(c); return 1; }
+    case 0x40: { unsigned hnd = c->Ebx & 0xFFFF; DWORD put = 0;
+        if (hnd == 1 || hnd == 2) { fwrite((void *)(uintptr_t)c->Edx, 1, c->Ecx, stdout); SET_AX(c, c->Ecx); CF_CLEAR(c); return 1; }
+        HANDLE h = get_handle(hnd);
+        if (!h || !WriteFile(h, (void *)(uintptr_t)c->Edx, c->Ecx, &put, NULL)) { CF_SET(c); SET_AX(c, 6); return 1; }
+        SET_AX(c, put); CF_CLEAR(c); return 1; }
+    case 0x42: { HANDLE h = get_handle(c->Ebx & 0xFFFF); LONG hi = (LONG)(c->Ecx & 0xFFFF);
+        if (!h) { CF_SET(c); SET_AX(c, 6); return 1; }
+        DWORD lo = SetFilePointer(h, (LONG)(((c->Ecx & 0xFFFF) << 16) | (c->Edx & 0xFFFF)), NULL, c->Eax & 3); (void)hi;
+        c->Edx = lo >> 16; SET_AX(c, lo & 0xFFFF); CF_CLEAR(c); return 1; }
+    case 0x1A: g_dta = (uint8_t *)(uintptr_t)c->Edx; return 1;           /* set disk transfer area */
+    case 0x2F: c->Ebx = (uint32_t)(uintptr_t)g_dta; return 1;            /* get DTA (ES:EBX) */
+    case 0x4E: case 0x4F: {                                              /* find first / next */
+        static HANDLE fh = INVALID_HANDLE_VALUE; WIN32_FIND_DATAA fd; BOOL ok;
+        if (ah == 0x4E) {
+            char hp[260]; const char *dp = (const char *)(uintptr_t)c->Edx;
+            if (host_path(dp, hp, sizeof hp)) { LOG("  findfirst \"%s\" -> bad drive\n", dp); CF_SET(c); SET_AX(c, 3); return 1; }
+            if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+            fh = FindFirstFileA(hp, &fd); ok = fh != INVALID_HANDLE_VALUE;
+            LOG("  findfirst \"%s\" (%s) -> %s\n", dp, hp, ok ? fd.cFileName : "none");
+        } else ok = fh != INVALID_HANDLE_VALUE && FindNextFileA(fh, &fd);
+        if (!ok) { CF_SET(c); SET_AX(c, ah == 0x4E ? 2 : 18); return 1; }
+        FILETIME lt; SYSTEMTIME st; FileTimeToLocalFileTime(&fd.ftLastWriteTime, &lt); FileTimeToSystemTime(&lt, &st);
+        g_dta[0x15] = (uint8_t)fd.dwFileAttributes;
+        *(uint16_t *)(g_dta + 0x16) = (uint16_t)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+        *(uint16_t *)(g_dta + 0x18) = (uint16_t)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
+        *(uint32_t *)(g_dta + 0x1A) = fd.nFileSizeLow;
+        { char nm[16]; snprintf(nm, sizeof nm, "%s", fd.cAlternateFileName[0] ? fd.cAlternateFileName : fd.cFileName); strcpy((char *)g_dta + 0x1E, nm); }
+        CF_CLEAR(c); return 1; }
+    case 0x43: { char hp[260]; if (host_path((const char *)(uintptr_t)c->Edx, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
+        DWORD a = GetFileAttributesA(hp); if (a == INVALID_FILE_ATTRIBUTES) { CF_SET(c); SET_AX(c, 2); return 1; }
+        c->Ecx = a & 0xFF; CF_CLEAR(c); return 1; }
+    case 0x48: { void *p = VirtualAlloc(NULL, (c->Ebx + 0xFFF) & ~0xFFFu, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* DOS allocate (flat: EBX = bytes here is a guess; logged) */
+        LOG("  DOS alloc EBX=%lx (unverified semantics)\n", c->Ebx);
+        if (!p) { CF_SET(c); SET_AX(c, 8); return 1; } c->Eax = (uint32_t)(uintptr_t)p; CF_CLEAR(c); return 1; }
+    case 0x44: if ((c->Eax & 0xFF) == 0) { c->Edx = 0x80D3; CF_CLEAR(c); return 1; } break;   /* ioctl get device info */
+    }
+    return 0;
+}
 
 /* Software interrupts the game makes. Return 1 when handled (the caller steps over the INT). */
 static int dos_int(uint8_t n, CONTEXT *c)
@@ -146,10 +240,37 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x30: SET_AX(c, 0x0005); return 1;                         /* DOS version 5.0 */
         case 0xFF: SET_AX(c, 0x0001); return 1;                         /* DOS/4G identify (AL != 0 = present) */
         case 0x4C: LOG("program exit, code %lu\n", c->Eax & 0xFF); ExitProcess(c->Eax & 0xFF);
+        default: return dos21(c);
         }
     } else if (n == 0x31) {                                              /* DPMI */
         switch (ax) {
         case 0x0006: c->Ecx = 0; c->Edx = 0; CF_CLEAR(c); return 1;     /* segment base: flat, 0 */
+        case 0x0007: case 0x0008: case 0x0009: CF_CLEAR(c); return 1;   /* set base/limit/rights: flat model, ignore */
+        case 0x0001: CF_CLEAR(c); return 1;                                    /* free descriptor */
+        case 0x0200: c->Ecx = 0xF000; c->Edx = 0xFEA5; CF_CLEAR(c); return 1;  /* get real-mode vector: fake BIOS entry */
+        case 0x0201: CF_CLEAR(c); return 1;                                    /* set real-mode vector: ignored */
+        case 0x000A: { uint16_t ds; __asm__ volatile ("movw %%ds, %0" : "=r"(ds)); SET_AX(c, ds); CF_CLEAR(c); return 1; }   /* alias of code selector -> flat data selector */
+        case 0x0900: SET_AX(c, g_vif); g_vif = 0; CF_CLEAR(c); return 1;     /* get and disable virtual interrupt state */
+        case 0x0901: SET_AX(c, g_vif); g_vif = 1; CF_CLEAR(c); return 1;     /* get and enable */
+        case 0x0902: SET_AX(c, g_vif); CF_CLEAR(c); return 1;                /* get state */
+        case 0x0600: case 0x0601: case 0x0602: case 0x0603: CF_CLEAR(c); return 1;   /* lock/unlock memory, mark pageable: no-ops */
+        case 0x0604: c->Ebx = 0; c->Ecx = 0x1000; CF_CLEAR(c); return 1;            /* page size */
+        case 0x0501: {                                                   /* allocate memory block */
+            uint32_t size = (c->Ebx << 16) | (c->Ecx & 0xFFFF);
+            void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!p) { CF_SET(c); SET_AX(c, 0x8012); return 1; }
+            uint32_t a = (uint32_t)(uintptr_t)p;
+            c->Ebx = a >> 16; c->Ecx = a & 0xFFFF; c->Esi = a >> 16; c->Edi = a & 0xFFFF; CF_CLEAR(c);
+            return 1;
+        }
+        case 0x0502: { void *p = (void *)(uintptr_t)((c->Esi << 16) | (c->Edi & 0xFFFF)); VirtualFree(p, 0, MEM_RELEASE); CF_CLEAR(c); return 1; }
+        case 0x0500: {                                                   /* free memory information */
+            uint32_t *m = (uint32_t *)(uintptr_t)c->Edi;
+            for (int i = 0; i < 12; i++) m[i] = 0xFFFFFFFF;
+            m[0] = 0x10000000; m[1] = m[2] = m[3] = m[4] = m[5] = m[6] = 0x10000; CF_CLEAR(c); return 1;
+        }
+        case 0x0204: c->Ecx = 0x23; c->Edx = g_vec[c->Ebx & 0xFF]; CF_CLEAR(c); return 1;   /* get PM interrupt vector */
+        case 0x0205: g_vec[c->Ebx & 0xFF] = c->Edx; CF_CLEAR(c); return 1;                  /* set PM interrupt vector */
         }
     }
     return 0;
@@ -167,11 +288,37 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     uint32_t off; const char *reg = region_of(c->Eip, &off);
     if (ip[k] == 0xCD) {
         uint8_t n = ip[k + 1];
-        if (g_traps++ < 400)
+        static uint32_t last_ip, same;
+        same = (c->Eip == last_ip) ? same + 1 : 0; last_ip = c->Eip;
+        if (same == 3) LOG("  (same INT site repeating...)\n");
+        if (same < 3 && g_traps++ < 600)
             LOG("INT %02Xh at %s+0x%x  AX=%04lX BX=%08lX CX=%08lX DX=%08lX\n", n, reg, off, c->Eax & 0xFFFF, c->Ebx, c->Ecx, c->Edx);
         if (dos_int(n, c)) { c->Eip += k + 2; return EXCEPTION_CONTINUE_EXECUTION; }
         LOG("stopping at first unhandled interrupt (INT %02Xh AX=%04lX)\n", n, c->Eax & 0xFFFF);
         ExitProcess(10);
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
+        ep->ExceptionRecord->ExceptionInformation[1] < 0x10000) {
+        /* A segment-override access with an absolute low address, e.g. mov cx, es:[2Ch] (the DOS PSP).
+         * Windows has no memory there and no LDT, so rewrite the instruction's disp32 to hit our own block. */
+        int j = 0, es = 0;
+        while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26 || ip[j] == 0x2E || ip[j] == 0x36 || ip[j] == 0x3E ||
+               ip[j] == 0x64 || ip[j] == 0x65) { if (ip[j] == 0x26) es = 1; j++; }
+        int op = (ip[j] == 0x0F) ? j + 2 : j + 1;
+        uint8_t modrm = ip[op];
+        if ((modrm & 0xC7) == 0x05) {
+            uint32_t *disp = (uint32_t *)(uintptr_t)(c->Eip + op + 1);
+            if (es && *disp < 0x1000) {
+                LOG("patch: ES:[0x%lx] -> PSP block at obj1+0x%x\n", (unsigned long)*disp, off);
+                *disp += (uint32_t)(uintptr_t)g_psp;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (*disp >= 0x400 && *disp < 0x500) {              /* BIOS data area (keyboard flags, timer ticks...) */
+                LOG("patch: [0x%lx] -> host BIOS data area at obj1+0x%x\n", (unsigned long)*disp, off);
+                *disp = *disp - 0x400 + (uint32_t)(uintptr_t)g_bda;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
     }
     if (ip[k] == 0xFA || ip[k] == 0xFB) {      /* CLI / STI: track a virtual interrupt flag, nothing else to do */
         g_vif = ip[k] == 0xFB;
@@ -188,6 +335,22 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s STTNG.OVL [data-base: lz|0]\n", argv[0]); return 1; }
+    {   /* The game's objects sit at fixed low addresses. Windows' own heaps/stacks (ASLR) sometimes land there:
+         * test the ranges first, and if they are taken, start a fresh process (a different layout) up to 30 times. */
+        void *a = VirtualAlloc((void *)0x10000, 0xE0000, MEM_RESERVE, PAGE_NOACCESS);
+        void *b = VirtualAlloc((void *)0xF0000, 0x183000, MEM_RESERVE, PAGE_NOACCESS);
+        if (a) VirtualFree(a, 0, MEM_RELEASE);
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
+        if (!a || !b) {
+            char tries[16]; DWORD n = GetEnvironmentVariableA("STTNG_HOST_TRY", tries, sizeof tries) ? (DWORD)atoi(tries) : 0;
+            if (n >= 30) { fprintf(stderr, "address ranges 0x10000-0x273000 are taken in every attempt\n"); return 90; }
+            snprintf(tries, sizeof tries, "%lu", n + 1); SetEnvironmentVariableA("STTNG_HOST_TRY", tries);
+            STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+            if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 91;
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD rc = 0; GetExitCodeProcess(pi.hProcess, &rc); return (int)rc;
+        }
+    }
     g_log = fopen("host.log", "w");
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
@@ -207,6 +370,31 @@ int main(int argc, char **argv)
     LOG("entry 0x%08x, stack 0x%08x; first bytes:", entry, stack);
     for (int i = 0; i < 16; i++) LOG(" %02X", *(uint8_t *)(uintptr_t)(entry + i));
     LOG("\n");
+    GetCurrentDirectoryA(sizeof g_root, g_root);                  /* started in game\STTNG: DOS C:\ is its parent */
+    { char *s = strrchr(g_root, '\\'); if (s) *s = 0; }
+    g_psp = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    memset(g_psp, 0, 0x1000);
+    g_psp[0] = 0xCD; g_psp[1] = 0x20;      /* INT 20h */
+    g_psp[0x80] = 0; g_psp[0x81] = '\r';   /* empty command tail */
+    /* Startup patches (object 1 offsets). The Watcom startup addresses the DOS PSP through ES with a register
+     * offset (EDI=0x81 = command tail). DOS/4G's ES has the PSP as base; ours has base 0, so point EDI at our PSP. */
+    {
+        /* Also ESI = 0 is the environment offset (scanned for "NO87="). The two instructions
+         *   a2602: sub esi,esi (2)   a2604: mov edi,0x81 (5)
+         * are replaced by a jump to a stub that loads real pointers and jumps back to a2609. */
+        uint8_t *env = g_psp + 0x800;
+        static const char env_init[] = "\0\0\1\0STTNG.EXE";   /* empty environment, then argc word and program name */
+        memcpy(env, env_init, sizeof env_init);
+        uint16_t flat_ds; __asm__ volatile ("movw %%ds, %0" : "=r"(flat_ds));
+        *(uint16_t *)(g_psp + 0x2C) = flat_ds;                /* PSP environment 'selector' = our flat DS */
+        uint8_t *stub = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        uint32_t site = g_obj[0].base + 0xA2602, back = g_obj[0].base + 0xA2609;
+        stub[0] = 0xBE; *(uint32_t *)(stub + 1) = (uint32_t)(uintptr_t)env;                  /* mov esi, env */
+        stub[5] = 0xBF; *(uint32_t *)(stub + 6) = (uint32_t)(uintptr_t)g_psp + 0x81;         /* mov edi, psp+0x81 */
+        stub[10] = 0xE9; *(uint32_t *)(stub + 11) = back - (uint32_t)(uintptr_t)(stub + 15); /* jmp back */
+        uint8_t *p = (uint8_t *)(uintptr_t)site;
+        p[0] = 0xE9; *(uint32_t *)(p + 1) = (uint32_t)(uintptr_t)stub - (site + 5); p[5] = 0x90; p[6] = 0x90;
+    }
     AddVectoredExceptionHandler(1, veh);
     __asm__ volatile ("movl %0, %%esp\n\txorl %%ebp, %%ebp\n\tjmp *%1" :: "r"(stack), "r"(entry) : "memory");
     return 0;

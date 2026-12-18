@@ -67,3 +67,35 @@ Where it stops (next work):
   environment and command line). The same trick applies to any other segment-override use found by scanning for
   `26/64/65` prefixes with absolute displacements.
 - After that: more DPMI calls (memory, interrupt vectors, real-mode callbacks), DOS file I/O, then the first `INT 10h`/VBE call.
+
+## Milestone 2 result: the game runs natively through its whole startup
+
+`host\sttng-host.exe` now gets from the entry point to the point where the game installs its interrupt handlers:
+
+1. Watcom C runtime startup, with the PSP/environment/command-tail patched to host-owned blocks
+   (stub jump at obj1+`0xA2602`; lazy patch of `ES:[disp32]` reads).
+2. The game prints its own banner on stdout: `Star Trek: The Next Generation, "A Final Unity", IBM Version 1.01a`.
+3. Reads `STTNG.INI` through the host's DOS file layer (`C:` = `game\`, `D:` = `cd\data`, the extracted game CD).
+4. Finds `D:\sttng.zip` (the resource archive on the CD) with find-first/next.
+5. DPMI: memory blocks, interrupt vectors, virtual interrupt flag, locks, descriptor aliases.
+6. Hooks **INT 08h** (timer, handler at obj1+`0x358E7`) and **INT 09h** (keyboard), then asks for DOS memory (`INT 31h AX=0100h`,
+   256 bytes: very likely the VBE info buffers).
+
+Setup needed: `python tools/bin2iso.py "cd/<game>.bin" cd/final-unity.iso`, then extract it with 7-Zip into `cd\data`.
+`UniVESA=OFF` in `game\STTNG\STTNG.INI` (backup `STTNG.INI.orig`): `UNIVBE.DRV` is 16-bit real-mode code that a native
+host can't run, and the host provides VESA itself. (This also suits the DOSBox setups.)
+
+Other facts learned:
+- Windows places its own heaps and stacks in the game's fixed address range at random (ASLR). The host checks the ranges
+  at start and re-launches itself until they are free (usually first try).
+- Video memory is not at `0xA0000` in this process: object 1 covers `0x10000..0xE889A`. The game's video access has to be
+  intercepted at the VBE level (`INT 10h`/4F05h banks, mode set), not at the address.
+- DOS memory (below 1 MB) can only be offered from the gap between the objects, `0xE8900..0xEFFFF` (~28 KB).
+  That's enough for VBE info buffers but not for large real-mode buffers.
+
+## Next, in order
+1. DOS memory pool in the gap; `INT 31h AX=0100h/0101h`.
+2. Timer: a thread that interrupts the main thread (SuspendThread/SetThreadContext) at 72.8 Hz and runs the game's INT 08h
+   handler on its own stack frame. This is also the place where pacing/frame rate becomes ours to control.
+3. VBE: `INT 10h AX=4F00h/4F01h/4F02h/4F05h`, window and framebuffer, then show it with Direct3D or SDL.
+4. Keyboard (INT 09h + port 60h), mouse (INT 33h), then sound.
