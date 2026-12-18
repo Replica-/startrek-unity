@@ -122,16 +122,40 @@ New in `host\host.c`:
 - **Mouse** (`INT 33h`): installed, 2 buttons; the calls (range, sensitivity, handler) are accepted and ignored.
 - The game then loads `D:\legaleze.spr` (legal screen), opens `C:\STTNG\HMIDRV.386` (the HMI sound driver) and stops there.
 
-### The sound wall (next)
+## Milestone 4 result: past startup, first drawing code runs natively
 
-`HMIDRV.386` and the HMI library code linked into the game load far pointers (`lds edx,[esp+1Ch]`, segment descriptors
-from `INT 31h AX=0000h`/`0007h`/`0009h`). A 32-bit Windows process can't create descriptors, so the driver can't run as-is.
-Plan: don't run HMI's driver at all. Intercept the HMI entry points the game uses (init, play sample, play MIDI, volume) and
-provide them from the host (OPL/MIDI synth + PCM mixer on WASAPI). First step: find the HMI API calls (function table in
-the game code around obj1+`0xCF000`) and see how much of it can be satisfied with stubs so the game gets past startup silently.
+What changed, in the order it was found:
 
-### Display (also next)
+- **Sound: bypassed, not emulated.** The game's HMI sound library loads `HMIDRV.386` (a 16-bit segmented driver), which can't
+  run in a Windows process (no LDT, no custom selectors). The game has an `Audio=None` option in `STTNG.INI`, so the host now
+  writes its own `STTNG-HOST.INI` (Audio=None, UniVESA=OFF) next to the original and redirects the game's reads of `STTNG.INI`
+  to it. The DOSBox launcher still uses the untouched original. `HMIDRV.386`/`HMIDET.*` opens are refused if anything asks.
+  **Sound is therefore off in the native host for now** (real sound = a later milestone: either play the game's sample and
+  MIDI calls through a host mixer/synth, or write an HMI-compatible replacement for the three or four calls it makes).
+- **Memory layout moved.** After the video mode was set, the game cleared its VGA window at `0xA0000`, which in the original
+  layout is *inside object 1's code* (object 1 loads at `0x10000` and runs to `0xE8900`). A code-diff-at-fault check showed
+  `obj1+0x90000..` zeroed. Fix: both objects are shifted up by `0x3FF0000` (everything internal is a fixup or a relative
+  branch, so a uniform shift is safe). The low megabyte is now ours: `0x20000-0x9FFFF` DOS memory pool (DPMI 0100h, real-mode
+  segment = address>>4) and `0xA0000-0xBFFFF` an ordinary 128 KB buffer standing in for the VGA window.
+- **Timer, now properly.** Ticks reach the game's own INT 08h handler (which chains to the old vector with `pushfd; call far`,
+  emulated in the exception handler). Several races were found and fixed:
+  - the handler's `mov es, ...` leaked into the interrupted code (the virtual ES base is now saved/restored per tick);
+  - `POPFD` can't restore IF in user mode, so a `CLI` is honoured for 1 ms only (game critical sections are microseconds);
+  - a tick sent while the main thread is inside exception dispatch is silently lost by Windows (the saved context wins), which
+    left the "handler active" flag stuck: ticks now enter through a stub that proves they arrived, and a lost tick is forgotten;
+  - the handler's return uses a `HLT` trampoline caught by the exception handler instead of a code stub.
+- **Host image pinned** (`--image-base=0x10000000`) so the host executable no longer lands on the game's fixed ranges (this was
+  the intermittent "address ranges taken" failure). The self-relaunch retry stays as a fallback.
 
-The game's drawing goes to a 64 KB window at `0xA0000` selected by `4F05h`. Since `0xA0000` is inside object 1 here, plan:
-patch the video-memory addresses (found by scanning for `A0000h`-relative accesses) or catch writes to a fake window, copy each
-bank into a 640x480 backing surface on bank switch/present, and show that surface with a GPU swap chain at the monitor's rate.
+State now: the game prints its banner, sets mode 101h, loads `LEGALEZE.SPR`, programs the palette (ports 3C8/3C9), starts
+scanning for CD directories and loading `STTNG.ZIP`/`STTNG.DIR`, runs timer ticks, draws via banked VBE writes. It then
+crashes **deterministically** (after ~8 ticks) in drawing code at `obj1+0x150f2`: `mov eax,[eax+4]` on an uninitialised
+`[ebp-4]` (a node pointer that should have been set by an earlier branch). Not yet diagnosed. The cause is data-dependent
+(something the game expected from a DOS/VBE call, a file read or an earlier stage), not the CPU.
+
+### Next
+1. Find why that drawing function sees an uninitialised node: check which earlier call it should have come from (callers of the
+   function at obj1+0x14f98..0x15100 area) and which input (file contents, VBE info, timer value) differs from DOS.
+2. Display: copy the 64 KB window to a 640x480 surface on `4F05h` bank changes and at present time, show it with
+   a GPU swap chain at the monitor rate (this is where the frame-rate unlock happens).
+3. Keyboard (INT 09h + port 60h) and mouse (INT 33h), then sound and movies.

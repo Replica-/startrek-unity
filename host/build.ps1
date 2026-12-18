@@ -4,6 +4,8 @@ $gcc = 'C:\msys64\mingw32\bin\gcc.exe'
 if (-not (Test-Path $gcc)) { throw "mingw32 gcc not found at $gcc (pacman -S mingw-w64-i686-gcc in MSYS2)." }
 $env:PATH = (Split-Path $gcc) + ';' + $env:PATH   # gcc's helper programs need their own folder on PATH
 $here = $PSScriptRoot
-& $gcc -O1 -g -Wall -static -o (Join-Path $here 'sttng-host.exe') (Join-Path $here 'host.c')
+# The game's objects live at fixed low addresses (0x10000-0x273000). Keep ASLR on (with ASLR off Windows packs its own
+# heaps into the low range) but move the preferred image base high so the host image doesn't land there.
+& $gcc -O1 -g -Wall -static -Wl,--image-base=0x10000000 -Wl,--dynamicbase -o (Join-Path $here 'sttng-host.exe') (Join-Path $here 'host.c')
 if ($LASTEXITCODE) { throw "build failed" }
 Write-Host "built host\sttng-host.exe"

@@ -25,7 +25,8 @@ static FILE *g_log;
 static int g_traps;
 static uint8_t g_bda[0x100];   /* stand-in for the BIOS data area at 0x400 (keyboard flags, tick counter ...) */
 static uint8_t *g_psp;        /* fake DOS PSP (256 bytes) that ES-relative reads are redirected to */
-static int g_vif = 1;         /* virtual interrupt flag (CLI/STI are privileged in Windows) */
+static volatile int g_vif = 1;         /* virtual interrupt flag (CLI/STI are privileged in Windows) */
+static volatile LONGLONG g_cli_qpc;    /* when the game last executed CLI (see timer_thread: POPFD can't be observed) */
 
 #define LOG(...) do { fprintf(stderr, __VA_ARGS__); if (g_log) { fprintf(g_log, __VA_ARGS__); fflush(g_log);} } while (0)
 
@@ -54,6 +55,17 @@ static uint32_t page_file_offset(uint32_t page_idx /* 0-based */)
     return g_dbase + h->data_pages + (pn - 1) * h->page_size;
 }
 
+/* Memory layout. The LE asks for object 1 at 0x10000 and object 2 at 0xF0000, but that collides with the VGA window the
+ * game draws into (0xA0000, which the game addresses with plain constants), so both objects are moved up by OBJ_SHIFT
+ * (all internal references are fixups, branches are relative, so a uniform shift is safe). Below 1 MB we then keep:
+ *   0x20000-0x9FFFF  DOS memory pool (DPMI 0100h blocks: real-mode segment = address >> 4)
+ *   0xA0000-0xBFFFF  VGA/VBE window, backed by ordinary memory the host copies to the screen */
+#define OBJ_SHIFT   0x3FF0000u
+#define POOL_BASE   0x20000u
+#define POOL_END    0xA0000u
+#define VIDEO_BASE  0xA0000u
+#define VIDEO_SIZE  0x20000u
+
 static int load_objects(void)
 {
     const LE_HEADER *h = g_img.h;
@@ -61,6 +73,7 @@ static int load_objects(void)
     for (uint32_t i = 0; i < h->nobj; i++) {
         memcpy(&g_obj[i], g_file + g_img.le_off + h->obj_tbl + i * sizeof(LE_OBJECT), sizeof(LE_OBJECT));
         LE_OBJECT *o = &g_obj[i];
+        o->base += OBJ_SHIFT;      /* relocated (the fixups follow): keeps 0x20000-0xBFFFF free for DOS memory and the VGA window */
         /* round the reservation up to the next 64 KB boundary: Windows only hands out such units, and the tail of
          * object 1 becomes the DOS-memory pool (see POOL_BASE) */
         SIZE_T sz = ((o->base + o->vsize + 0xFFFFu) & ~0xFFFFu) - o->base;
@@ -129,6 +142,7 @@ static int apply_fixups(void)
 }
 
 /* ---- trapping DOS interrupts and port I/O ---- */
+static uint8_t *g_code_snap;   /* copy of object 1 as loaded, for diagnosing overwritten code */
 static const char *region_of(uint32_t a, uint32_t *off)
 {
     static char buf[32];
@@ -161,6 +175,10 @@ static int host_path(const char *dos, char *out, size_t n)
     else if (cd) snprintf(tmp, sizeof tmp, "\\%s", dos);
     else snprintf(tmp, sizeof tmp, "%s\\%s", g_cwd, dos);
     for (i = 0; tmp[i]; i++) if (tmp[i] == '/') tmp[i] = '\\';
+    {   /* the host reads its own copy of the INI (sound settings differ from the DOSBox setup) */
+        size_t L = strlen(tmp);
+        if (!cd && L >= 9 && _stricmp(tmp + L - 9, "sttng.ini") == 0) { memcpy(tmp + L - 9, "STTNG-HOST", 10); memcpy(tmp + L + 1, ".INI", 5); }
+    }
     if (cd) snprintf(out, n, "%s\\..\\cd\\data%s", g_root, tmp);
     else snprintf(out, n, "%s%s", g_root, tmp);
     return 0;
@@ -186,6 +204,13 @@ static int dos21(CONTEXT *c)
         if (d[0] == '\\' ) snprintf(g_cwd, sizeof g_cwd, "%s", d); CF_CLEAR(c); return 1; }
     case 0x3D: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx; unsigned mode = c->Eax & 7;
         if (host_path(d, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
+        if (strstr(hp, "HMI") || strstr(hp, "hmi")) {            /* HMI .386 drivers run in their own segments: not loadable here */
+            const char *base = strrchr(hp, '\\'); base = base ? base + 1 : hp;
+            if (_strnicmp(base, "hmidrv", 6) == 0 || _strnicmp(base, "hmidet", 6) == 0) {
+                LOG("  open \"%s\" -> refused (HMI driver can't run in a flat Windows process)\n", d);
+                CF_SET(c); SET_AX(c, 2); return 1;
+            }
+        }
         HANDLE h = CreateFileA(hp, mode == 0 ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         LOG("  open \"%s\" -> %s\n", d, h == INVALID_HANDLE_VALUE ? "not found" : "ok");
         if (h == INVALID_HANDLE_VALUE) { CF_SET(c); SET_AX(c, 2); return 1; }
@@ -220,7 +245,9 @@ static int dos21(CONTEXT *c)
         *(uint16_t *)(g_dta + 0x16) = (uint16_t)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
         *(uint16_t *)(g_dta + 0x18) = (uint16_t)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
         *(uint32_t *)(g_dta + 0x1A) = fd.nFileSizeLow;
-        { char nm[16]; snprintf(nm, sizeof nm, "%s", fd.cAlternateFileName[0] ? fd.cAlternateFileName : fd.cFileName); strcpy((char *)g_dta + 0x1E, nm); }
+        { char nm[16]; snprintf(nm, sizeof nm, "%s", fd.cAlternateFileName[0] ? fd.cAlternateFileName : fd.cFileName);
+          if (_stricmp(fd.cFileName, "STTNG-HOST.INI") == 0) strcpy(nm, "STTNG.INI");      /* hide the host-only INI redirect */
+          strcpy((char *)g_dta + 0x1E, nm); }
         CF_CLEAR(c); return 1; }
     case 0x43: { char hp[260]; if (host_path((const char *)(uintptr_t)c->Edx, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
         DWORD a = GetFileAttributesA(hp); if (a == INVALID_FILE_ATTRIBUTES) { CF_SET(c); SET_AX(c, 2); return 1; }
@@ -234,8 +261,6 @@ static int dos21(CONTEXT *c)
 }
 
 /* ---- DOS memory pool (the only free low addresses: the gap between the two LE objects) ---- */
-#define POOL_BASE 0xE9000u
-#define POOL_END  0xF0000u
 static uint32_t g_pool_top = POOL_BASE;
 #define FAKE_SEL_BASE 0x1000u            /* invented selector values; segment loads of these are emulated */
 static uint32_t g_fake_base[16];         /* base address for fake selector FAKE_SEL_BASE + 8*n */
@@ -328,9 +353,14 @@ static void io_out(unsigned port, int size, uint32_t v)
 /* ---- Timer thread: delivers the game's INT 08h handler at the PIT rate ---- */
 static HANDLE g_main_thread;
 static uint8_t *g_iret_stub;                           /* default vector target: a single IRETD */
+static uint32_t g_isr_vseg[6];                         /* g_vseg as it was when the tick interrupted the game */
 static volatile LONG g_isr_active;
 static volatile uint32_t g_isr_ret;                    /* where the trampoline resumes the interrupted code */
 static uint8_t *g_isr_tramp;
+static uint8_t *g_isr_entry;                           /* stub the interrupted thread is sent to first */
+static volatile uint8_t g_isr_started;                 /* set by that stub: proves the tick reached the game */
+static volatile uint32_t g_isr_handler;                /* the game's INT 08h handler for the current tick */
+static volatile unsigned g_ticks_lost;
 static volatile unsigned g_ticks_delivered, g_ticks_skipped;
 
 static DWORD WINAPI timer_thread(LPVOID unused)
@@ -350,21 +380,43 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         if (now.QuadPart - next.QuadPart > f.QuadPart / 5) next = now;           /* fell far behind: resync */
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
-        if (!g_vif || g_isr_active) { g_ticks_skipped++; continue; }
+        /* The usual idiom is PUSHFD / CLI / ... / POPFD, and POPFD can't restore IF in user mode (no fault to catch), so a
+         * CLI is only honoured for 1 ms: real critical sections in this game are microseconds long. */
+        int masked = !g_vif && (now.QuadPart - g_cli_qpc) < f.QuadPart / 1000;
+        if (masked || g_isr_active) {
+            if ((++g_ticks_skipped % 200) == 0) {
+                CONTEXT dc; dc.ContextFlags = CONTEXT_CONTROL; uint32_t eip = 0, esp = 0;
+                SuspendThread(g_main_thread); if (GetThreadContext(g_main_thread, &dc)) { eip = dc.Eip; esp = dc.Esp; } ResumeThread(g_main_thread);
+                uint32_t o3; const char *r3 = region_of(eip, &o3);
+                LOG("timer: %u skipped so far (vif=%d isr_active=%ld), %u delivered; main thread at %s+0x%x esp=%08x\n", g_ticks_skipped, (int)g_vif, (long)g_isr_active, g_ticks_delivered, r3, o3, esp);
+            }
+            continue;
+        }
+        int delivered_now = 0;
         SuspendThread(g_main_thread);
         CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= 0x10000 && cx.Eip < POOL_BASE && !g_isr_active) {
+        if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= g_obj[0].base && cx.Eip < g_obj[0].base + g_obj[0].vsize && !g_isr_active) {
             uint32_t *sp = (uint32_t *)(uintptr_t)cx.Esp;
-            g_isr_ret = cx.Eip; g_isr_active = 1;
+            g_isr_ret = cx.Eip; g_isr_active = 1; memcpy(g_isr_vseg, g_vseg, sizeof g_vseg);
             *--sp = cx.EFlags;                      /* IRETD frame: EIP, CS, EFLAGS (handler pops them) */
             *--sp = cx.SegCs;
             *--sp = (uint32_t)(uintptr_t)g_isr_tramp;
-            cx.Esp = (DWORD)(uintptr_t)sp; cx.Eip = handler;
+            cx.Esp = (DWORD)(uintptr_t)sp; cx.Eip = (DWORD)(uintptr_t)g_isr_entry; g_isr_handler = handler; g_isr_started = 0;
             SetThreadContext(g_main_thread, &cx);
+            delivered_now = 1;
             g_ticks_delivered++;
+            if (g_ticks_delivered <= 8) { uint32_t o4; const char *r4 = region_of(cx.Eip, &o4); LOG("timer: tick %u interrupts %s+0x%x esp=%08lx fl=%08lx cs=%lx\n", g_ticks_delivered, r4, o4, cx.Esp + 12, cx.EFlags, cx.SegCs); }
             if ((g_ticks_delivered % 200) == 0) LOG("timer: %u ticks delivered, %u skipped\n", g_ticks_delivered, g_ticks_skipped);
         } else g_ticks_skipped++;
         ResumeThread(g_main_thread);
+        if (delivered_now) {
+            /* If the main thread was in the middle of exception dispatch (e.g. one of our emulated instructions), Windows
+             * resumes it from the context it saved earlier and the new one is lost. The entry stub sets g_isr_started; if
+             * that doesn't happen shortly, the tick never reached the game: forget it so later ticks aren't blocked. */
+            LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+            do { if (g_isr_started) break; YieldProcessor(); QueryPerformanceCounter(&t1); } while (t1.QuadPart - t0.QuadPart < f.QuadPart / 200);
+            if (!g_isr_started) { g_isr_active = 0; g_ticks_delivered--; g_ticks_lost++; }
+        }
     }
 }
 
@@ -372,9 +424,11 @@ static void start_timer(void)
 {
     uint8_t *page = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     g_iret_stub = page; page[0] = 0xCF;                                  /* iretd */
-    g_isr_tramp = page + 16;                                             /* mov [g_isr_active],0 ; jmp [g_isr_ret] */
-    g_isr_tramp[0] = 0xC7; g_isr_tramp[1] = 0x05; *(uint32_t *)(g_isr_tramp + 2) = (uint32_t)(uintptr_t)&g_isr_active; *(uint32_t *)(g_isr_tramp + 6) = 0;
-    g_isr_tramp[10] = 0xFF; g_isr_tramp[11] = 0x25; *(uint32_t *)(g_isr_tramp + 12) = (uint32_t)(uintptr_t)&g_isr_ret;
+    g_isr_tramp = page + 16;                                             /* HLT: faults into the VEH, which resumes the interrupted code */
+    g_isr_tramp[0] = 0xF4;
+    g_isr_entry = page + 32;                                             /* mov byte [g_isr_started],1 ; jmp [g_isr_handler] (neither changes flags) */
+    g_isr_entry[0] = 0xC6; g_isr_entry[1] = 0x05; *(uint32_t *)(g_isr_entry + 2) = (uint32_t)(uintptr_t)&g_isr_started; g_isr_entry[6] = 1;
+    g_isr_entry[7] = 0xFF; g_isr_entry[8] = 0x25; *(uint32_t *)(g_isr_entry + 9) = (uint32_t)(uintptr_t)&g_isr_handler;
     for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
     CreateThread(NULL, 0, timer_thread, NULL, 0, NULL);
@@ -474,6 +528,11 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (c->Eip == (uint32_t)(uintptr_t)g_isr_tramp) {     /* the game's INT 08h handler has returned (its IRETD landed on our HLT) */
+        memcpy(g_vseg, g_isr_vseg, sizeof g_vseg);        /* the handler's own ES/DS loads must not leak into the interrupted code */
+        c->Eip = g_isr_ret; g_isr_active = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     const uint8_t *ip = (const uint8_t *)(uintptr_t)c->Eip;
     int k = 0;
     while (ip[k] == 0x66 || ip[k] == 0x67) k++;
@@ -540,14 +599,47 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             }
         }
     }
+    if (ip[k] == 0xFF && ((ip[k + 1] >> 3) & 7) == 3 && (ip[k + 1] >> 6) != 3) {
+        /* call m16:32 (far call through a stored vector, e.g. chaining to the previous INT 08h handler). The stored
+         * selector is meaningless here, so do it as a call that pushes CS and the return address, which is what the
+         * target's IRETD/RETF expects. */
+        uint32_t ea; int n = modrm_ea(ip + k + 1, c, &ea);
+        if (n >= 0) {
+            uint32_t off32 = *(uint32_t *)(uintptr_t)ea;
+            uint32_t *sp = (uint32_t *)(uintptr_t)c->Esp;
+            *--sp = c->SegCs; *--sp = c->Eip + k + 1 + n;
+            c->Esp = (DWORD)(uintptr_t)sp; c->Eip = off32;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (ip[k] == 0xFA || ip[k] == 0xFB) {      /* CLI / STI: track a virtual interrupt flag, nothing else to do */
         g_vif = ip[k] == 0xFB;
+        if (!g_vif) { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_cli_qpc = q.QuadPart; }
         c->Eip += k + 1; return EXCEPTION_CONTINUE_EXECUTION;
     }
     LOG("fault code=%08lX at %s+0x%x (0x%08lx) bytes:", code, reg, off, c->Eip);
     for (int i = 0; i < 12; i++) LOG(" %02X", ip[i]);
     LOG("\n  EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX ESI=%08lX EDI=%08lX EBP=%08lX ESP=%08lX\n",
         c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+    LOG("  stack:");
+    for (int i = 0; i < 8; i++) { uint32_t v = ((uint32_t *)(uintptr_t)c->Esp)[i]; uint32_t o2; const char *r2 = region_of(v, &o2); LOG(" %08x(%s+%x)", v, r2, o2); }
+    LOG("\n  ebp chain:");
+    for (uint32_t bp = c->Ebp, d = 0; d < 8 && bp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)bp, 8); d++) {
+        uint32_t ra = ((uint32_t *)(uintptr_t)bp)[1], o5; const char *r5 = region_of(ra, &o5); LOG(" %s+0x%x", r5, o5);
+        uint32_t nb = ((uint32_t *)(uintptr_t)bp)[0]; if (nb <= bp) break; bp = nb;
+    }
+    LOG("\n");
+    if (g_code_snap) {                          /* code that changed since load (self-modification or a stray write) */
+        uint8_t *cb = (uint8_t *)(uintptr_t)g_obj[0].base;
+        uint32_t n = 0, i = 0, len = g_obj[0].vsize;
+        while (i < len && n < 40) {
+            if (cb[i] != g_code_snap[i]) {
+                uint32_t j = i; while (j < len && cb[j] != g_code_snap[j]) j++;
+                if (j - i >= 16) { LOG("  code changed: obj1+0x%x .. +0x%x (%u bytes)\n", i, j, j - i); n++; }
+                i = j;
+            } else i++;
+        }
+    }
     ExitProcess(11);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -557,8 +649,8 @@ int main(int argc, char **argv)
     if (argc < 2) { fprintf(stderr, "usage: %s STTNG.OVL [data-base: lz|0]\n", argv[0]); return 1; }
     {   /* The game's objects sit at fixed low addresses. Windows' own heaps/stacks (ASLR) sometimes land there:
          * test the ranges first, and if they are taken, start a fresh process (a different layout) up to 30 times. */
-        void *a = VirtualAlloc((void *)0x10000, 0xE0000, MEM_RESERVE, PAGE_NOACCESS);
-        void *b = VirtualAlloc((void *)0xF0000, 0x183000, MEM_RESERVE, PAGE_NOACCESS);
+        void *a = VirtualAlloc((void *)POOL_BASE, VIDEO_BASE + VIDEO_SIZE - POOL_BASE, MEM_RESERVE, PAGE_NOACCESS);
+        void *b = VirtualAlloc((void *)(0x10000 + OBJ_SHIFT), 0x270000, MEM_RESERVE, PAGE_NOACCESS);
         if (a) VirtualFree(a, 0, MEM_RELEASE);
         if (b) VirtualFree(b, 0, MEM_RELEASE);
         if (!a || !b) {
@@ -577,6 +669,23 @@ int main(int argc, char **argv)
         }
     }
     g_log = fopen("host.log", "w");
+    if (!VirtualAlloc((void *)POOL_BASE, POOL_END - POOL_BASE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
+        !VirtualAlloc((void *)VIDEO_BASE, VIDEO_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) { LOG("cannot map the DOS pool / video window\n"); return 4; }
+    {   /* The host runs the game from its own copy of the INI: no sound driver (HMI's .386 drivers can't run in a Windows
+         * process, see docs/native-host.md) and no UniVBE. The original STTNG.INI is left alone for the DOSBox launcher. */
+        FILE *in = fopen("STTNG.INI", "rb"), *out = in ? fopen("STTNG-HOST.INI", "wb") : NULL;
+        if (in && out) {
+            char line[256];
+            while (fgets(line, sizeof line, in)) {
+                const char *nl = strstr(line, "\r\n") ? "\r\n" : "\n";
+                if (_strnicmp(line, "Audio=", 6) == 0) fprintf(out, "Audio=None%s", nl);
+                else if (_strnicmp(line, "UniVESA=", 8) == 0) fprintf(out, "UniVESA=OFF%s", nl);
+                else fputs(line, out);
+            }
+        }
+        if (in) fclose(in);
+        if (out) fclose(out);
+    }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 1; }
     fseek(f, 0, SEEK_END); g_size = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
@@ -590,6 +699,16 @@ int main(int argc, char **argv)
     g_dbase = (argc > 2 && argv[2][0] == '0') ? 0 : (uint32_t)g_img.mz_off;
     if (load_objects()) return 2;
     if (apply_fixups()) return 3;
+    g_code_snap = malloc(g_obj[0].vsize);
+    if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);
+    if (getenv("STTNG_HOST_DUMP")) {            /* write the relocated objects for offline analysis, then stop */
+        for (uint32_t i = 0; i < h->nobj; i++) {
+            char nm[32]; snprintf(nm, sizeof nm, "obj%u.bin", i + 1);
+            FILE *o = fopen(nm, "wb"); fwrite((void *)(uintptr_t)g_obj[i].base, 1, g_obj[i].vsize, o); fclose(o);
+        }
+        LOG("dumped objects (base 0x%x and 0x%x)\n", g_obj[0].base, g_obj[1].base);
+        return 0;
+    }
     uint32_t entry = g_obj[h->eip_obj - 1].base + h->eip;
     uint32_t stack = g_obj[h->esp_obj - 1].base + h->esp;
     LOG("entry 0x%08x, stack 0x%08x; first bytes:", entry, stack);
