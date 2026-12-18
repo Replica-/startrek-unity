@@ -15,6 +15,7 @@ Only the wrapper, configs and docs are in git. Game files, CD images and DOSBox 
 | `tools\setup-runtime.ps1` | yes | Copies DOSBox ECE r4230 from an eXoDOS install into `runtime\` |
 | `game\` | no | DOS C: drive: `STTNG\` (installed game, saves in `STTNG\SAVEGAME`), `STPREVU\` (demo), `run.bat` (eXoDOS menu) |
 | `cd\` | no | CD images: game CD (mounted as D:) and the demo CD (E:) |
+| `runtime\dosbox-staging\` | no | DOSBox Staging 0.81, the default runner |
 | `runtime\dosbox-ece4230\` | no | DOSBox ECE r4230, the build eXoDOS uses for this game |
 | `extras\` | no | Install guide, technical supplement, strategy guide (PDF) |
 | `archive\` | no | The original eXoDOS zip |
@@ -24,8 +25,12 @@ Inside DOSBox: `C:` = `game\`, `D:` = the game CD, `E:` = the demo CD. The game'
 
 ## Launch
 
+The default runner is **DOSBox Staging** (`dosbox\staging.conf`: dynamic core, `cycles=max`, vsync off, sharp shader).
+`-Runner ece` goes back to the original eXoDOS setup (DOSBox ECE r4230 with `dosbox\dosbox.conf`).
+
 ```powershell
 .\launch.ps1                  # straight into the game
+.\launch.ps1 -Runner ece      # the original eXoDOS runner and settings
 .\launch.ps1 -Mode menu       # eXoDOS menu: game / interactive demo / demo loop
 .\launch.ps1 -Mode demo
 .\launch.ps1 -Mode setup      # the game's SETUP.EXE (sound card, video)

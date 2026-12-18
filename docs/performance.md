@@ -31,6 +31,28 @@ None of these changes are tested yet. Each is an opt-in overlay, so the default 
 6. Later: upscale the 640x480 output with a shader (Staging `glshader`), and maybe swap the movies for
    upscaled versions (ffmpeg / Real-ESRGAN). That depends on reverse-engineering the movie format.
 
+## Unlocking the frame rate: what is and isn't possible
+
+Checked in the Staging log: the game runs in VESA 640x480 (256 colours in menus, 16-bit high colour in play)
+at **70 Hz**. That is the game's own video timing.
+
+- Possible: remove the emulator limits. `dosbox\staging.conf` uses the dynamic core, `cycles=max`, `vsync=off` and
+  variable-rate presentation, so the game is never CPU-starved and slowdowns come only from the game itself.
+- Not possible from the wrapper alone: drawing more than 70 game frames a second. Game logic and rendering are
+  tied to that mode and the game's own timers, so higher `cycles` only stops slowdown, it doesn't add frames.
+- Options beyond that: (a) frame interpolation on the output (capture the window, run RIFE, and display it),
+  which adds latency and is better for cutscenes than for combat; (b) reverse-engineering `STTNG.EXE`, which
+  you said you'd rather skip.
+
+Verified on the Staging runner: the game boots and reaches VESA mode 111h. Real fps numbers are not measured yet.
+
+## Textures
+
+All art is 2D bitmaps (`.IMG`, `.SPR`, `.RM`, `.AST`) in `game\STTNG`, drawn at 640x480. Without the file formats
+there are two safe routes: a post-process shader on the whole picture (already `sharp`; Staging also has CRT and
+xBR-style shaders in `runtime\dosbox-staging\resources\glshaders`), or an offline AI upscale of the movies
+(ffmpeg + Real-ESRGAN), which needs the movie format first. Replacing individual sprites needs the sprite formats decoded.
+
 ## How to compare
 
 Use one save (`game\STTNG\SAVEGAME`) and one scene (bridge, then away team, then a space battle).
