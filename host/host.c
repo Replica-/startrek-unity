@@ -25,7 +25,10 @@ static FILE *g_log;
 static int g_traps;
 static uint8_t g_bda[0x100];   /* stand-in for the BIOS data area at 0x400 (keyboard flags, tick counter ...) */
 static uint8_t *g_psp;        /* fake DOS PSP (256 bytes) that ES-relative reads are redirected to */
-static volatile int g_vif = 1;         /* virtual interrupt flag (CLI/STI are privileged in Windows) */
+static uint32_t g_dpmi_next = 0x30000000u;                 /* next DPMI 0501 block address */
+static uint32_t g_watch;                                   /* STTNG_HOST_WATCH=<hex addr>: log writes to this dword */
+static volatile int g_watch_rearm;
+static volatile int g_vif = 1;        /* virtual interrupt flag (CLI/STI are privileged in Windows) */
 static volatile LONGLONG g_cli_qpc;    /* when the game last executed CLI (see timer_thread: POPFD can't be observed) */
 
 #define LOG(...) do { fprintf(stderr, __VA_ARGS__); if (g_log) { fprintf(g_log, __VA_ARGS__); fflush(g_log);} } while (0)
@@ -217,13 +220,17 @@ static int dos21(CONTEXT *c)
         int dh = new_handle(h); SET_AX(c, dh); CF_CLEAR(c); return 1; }
     case 0x3E: { HANDLE h = get_handle(c->Ebx & 0xFFFF); if (h) { CloseHandle(h); g_handles[c->Ebx & 0xFFFF] = NULL; } CF_CLEAR(c); return 1; }
     case 0x3F: { HANDLE h = get_handle(c->Ebx & 0xFFFF); DWORD got = 0;
-        if (!h || !ReadFile(h, (void *)(uintptr_t)c->Edx, c->Ecx, &got, NULL)) { CF_SET(c); SET_AX(c, 6); return 1; }
-        SET_AX(c, got); c->Eax &= 0xFFFF; CF_CLEAR(c); return 1; }
+        DWORD wold; int wp = g_watch && c->Edx <= g_watch && g_watch < c->Edx + c->Ecx + 0x1000;   /* a watched page is read-only: ReadFile would fail */
+        if (wp) VirtualProtect((void *)(uintptr_t)(g_watch & ~0xFFFu), 0x1000, PAGE_READWRITE, &wold);
+        BOOL rok = h && ReadFile(h, (void *)(uintptr_t)c->Edx, c->Ecx, &got, NULL);
+        if (wp) VirtualProtect((void *)(uintptr_t)(g_watch & ~0xFFFu), 0x1000, PAGE_READONLY, &wold);
+        if (!rok) { CF_SET(c); SET_AX(c, 6); return 1; }
+        c->Eax = got; CF_CLEAR(c); return 1; }          /* DOS/4G returns the full 32-bit byte count in EAX */
     case 0x40: { unsigned hnd = c->Ebx & 0xFFFF; DWORD put = 0;
-        if (hnd == 1 || hnd == 2) { fwrite((void *)(uintptr_t)c->Edx, 1, c->Ecx, stdout); SET_AX(c, c->Ecx); CF_CLEAR(c); return 1; }
+        if (hnd == 1 || hnd == 2) { fwrite((void *)(uintptr_t)c->Edx, 1, c->Ecx, stdout); c->Eax = c->Ecx; CF_CLEAR(c); return 1; }
         HANDLE h = get_handle(hnd);
         if (!h || !WriteFile(h, (void *)(uintptr_t)c->Edx, c->Ecx, &put, NULL)) { CF_SET(c); SET_AX(c, 6); return 1; }
-        SET_AX(c, put); CF_CLEAR(c); return 1; }
+        c->Eax = put; CF_CLEAR(c); return 1; }
     case 0x42: { HANDLE h = get_handle(c->Ebx & 0xFFFF); LONG hi = (LONG)(c->Ecx & 0xFFFF);
         if (!h) { CF_SET(c); SET_AX(c, 6); return 1; }
         DWORD lo = SetFilePointer(h, (LONG)(((c->Ecx & 0xFFFF) << 16) | (c->Edx & 0xFFFF)), NULL, c->Eax & 3); (void)hi;
@@ -430,6 +437,7 @@ static void start_timer(void)
     g_isr_entry[0] = 0xC6; g_isr_entry[1] = 0x05; *(uint32_t *)(g_isr_entry + 2) = (uint32_t)(uintptr_t)&g_isr_started; g_isr_entry[6] = 1;
     g_isr_entry[7] = 0xFF; g_isr_entry[8] = 0x25; *(uint32_t *)(g_isr_entry + 9) = (uint32_t)(uintptr_t)&g_isr_handler;
     for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
+    if (getenv("STTNG_HOST_NOTIMER")) { LOG("timer thread disabled (STTNG_HOST_NOTIMER)\n"); return; }
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
     CreateThread(NULL, 0, timer_thread, NULL, 0, NULL);
 }
@@ -503,9 +511,15 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x0604: c->Ebx = 0; c->Ecx = 0x1000; CF_CLEAR(c); return 1;            /* page size */
         case 0x0501: {                                                   /* allocate memory block */
             uint32_t size = (c->Ebx << 16) | (c->Ecx & 0xFFFF);
-            void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            { static int winit; if (!winit) { winit = 1; const char *e = getenv("STTNG_HOST_WATCH"); if (e) g_watch = strtoul(e, NULL, 16); } }
+            /* deterministic addresses (bump allocator) make runs comparable; fall back to anywhere */
+            void *p = VirtualAlloc((void *)(uintptr_t)g_dpmi_next, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p) g_dpmi_next += (size + 0xFFFF) & ~0xFFFFu;
+            else p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!p) { CF_SET(c); SET_AX(c, 0x8012); return 1; }
             uint32_t a = (uint32_t)(uintptr_t)p;
+            LOG("  DPMI alloc %u bytes -> %08x\n", size, a);
+            if (g_watch >= a && g_watch < a + size) { DWORD old; VirtualProtect((void *)(uintptr_t)(g_watch & ~0xFFFu), 0x1000, PAGE_READONLY, &old); LOG("  watching %08x\n", g_watch); }
             c->Ebx = a >> 16; c->Ecx = a & 0xFFFF; c->Esi = a >> 16; c->Edi = a & 0xFFFF; CF_CLEAR(c);
             return 1;
         }
@@ -526,11 +540,34 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
     CONTEXT *c = ep->ContextRecord;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && g_watch_rearm) {          /* debugging aid: write watch, step finished */
+        DWORD old; g_watch_rearm = 0;
+        LOG("    -> [%08x] now %08x\n", g_watch, *(uint32_t *)(uintptr_t)g_watch);
+        VirtualProtect((void *)(uintptr_t)(g_watch & ~0xFFFu), 0x1000, PAGE_READONLY, &old);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION && g_watch && ep->ExceptionRecord->ExceptionInformation[0] == 1 &&
+        (ep->ExceptionRecord->ExceptionInformation[1] & ~0xFFFu) == (g_watch & ~0xFFFu)) {
+        DWORD old; uint32_t woff; const char *wreg = region_of(c->Eip, &woff);
+        uint32_t wa = (uint32_t)ep->ExceptionRecord->ExceptionInformation[1];
+        if (wa >= g_watch && wa < g_watch + 4)
+            LOG("WATCH write to %08x at %s+0x%x  EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX ESI=%08lX EDI=%08lX EBP=%08lX [was %08x]\n",
+                wa, wreg, woff, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, *(uint32_t *)(uintptr_t)g_watch);
+        VirtualProtect((void *)(uintptr_t)(g_watch & ~0xFFFu), 0x1000, PAGE_READWRITE, &old);
+        c->EFlags |= 0x100; g_watch_rearm = 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_ILLEGAL_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
     if (c->Eip == (uint32_t)(uintptr_t)g_isr_tramp) {     /* the game's INT 08h handler has returned (its IRETD landed on our HLT) */
         memcpy(g_vseg, g_isr_vseg, sizeof g_vseg);        /* the handler's own ES/DS loads must not leak into the interrupted code */
         c->Eip = g_isr_ret; g_isr_active = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (c->Eip == (uint32_t)(uintptr_t)g_isr_entry) {
+        /* A tick landed while the CPU was already raising an exception for the interrupted instruction (an INT, IN, OUT...): the
+         * new context replaced the saved one but the exception record is the old one. Just run the handler; when it returns the
+         * instruction executes again and raises its exception afresh. */
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     const uint8_t *ip = (const uint8_t *)(uintptr_t)c->Eip;
@@ -572,6 +609,33 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
                       if (size == 1) c->Eax = (c->Eax & ~0xFFu) | (v & 0xFF); else if (size == 2) c->Eax = (c->Eax & ~0xFFFFu) | (v & 0xFFFF); else c->Eax = v; }
             else io_out(port, size, size == 1 ? (c->Eax & 0xFF) : size == 2 ? (c->Eax & 0xFFFF) : c->Eax);
             c->Eip += j + 1 + (imm ? 1 : 0); return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
+        ep->ExceptionRecord->ExceptionInformation[1] < 0x10000 && g_vseg[0]) {
+        /* ES:[reg...] through an invented ES selector (a DPMI 0100 DOS-memory block): there is nothing to patch, so run the
+         * common load/store forms here with the block's base added. */
+        int j = 0, es = 0, w16 = 0;
+        while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26) { if (ip[j] == 0x26) es = 1; if (ip[j] == 0x66) w16 = 1; j++; }
+        if (es) {
+            uint8_t o = ip[j]; int two = (o == 0x0F), o2 = two ? ip[j + 1] : 0; const uint8_t *m = ip + j + 1 + two; uint32_t ea;
+            int n = modrm_ea(m, c, &ea), rg = (m[0] >> 3) & 7, done = 0, ilen = 0;
+            if (n > 0) {
+                uint8_t *p = (uint8_t *)(uintptr_t)(ea + g_vseg[0]);
+                DWORD *r32 = reg32(c, rg);
+                uint8_t *r8 = rg < 4 ? (uint8_t *)reg32(c, rg) : (uint8_t *)reg32(c, rg - 4) + 1;
+                ilen = j + 1 + two + n;
+                if (!two && o == 0x8B) { if (w16) *(uint16_t *)r32 = *(uint16_t *)p; else *r32 = *(uint32_t *)p; done = 1; }
+                else if (!two && o == 0x89) { if (w16) *(uint16_t *)p = (uint16_t)*r32; else *(uint32_t *)p = *r32; done = 1; }
+                else if (!two && o == 0x8A) { *r8 = *p; done = 1; }
+                else if (!two && o == 0x88) { *p = *r8; done = 1; }
+                else if (two && (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF)) {
+                    uint32_t v = (o2 & 1) ? (o2 == 0xB7 ? *(uint16_t *)p : (uint32_t)(int32_t)*(int16_t *)p) : (o2 == 0xB6 ? *p : (uint32_t)(int32_t)(int8_t)*p);
+                    if (w16) *(uint16_t *)r32 = (uint16_t)v; else *r32 = v; done = 1; }
+                else if (!two && o == 0xC7 && rg == 0) { if (w16) { *(uint16_t *)p = *(uint16_t *)(m + n); ilen += 2; } else { *(uint32_t *)p = *(uint32_t *)(m + n); ilen += 4; } done = 1; }
+                else if (!two && o == 0xC6 && rg == 0) { *p = m[n]; ilen += 1; done = 1; }
+            }
+            if (done) { c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION; }
         }
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
@@ -617,12 +681,34 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         if (!g_vif) { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_cli_qpc = q.QuadPart; }
         c->Eip += k + 1; return EXCEPTION_CONTINUE_EXECUTION;
     }
-    LOG("fault code=%08lX at %s+0x%x (0x%08lx) bytes:", code, reg, off, c->Eip);
+    LOG("host image base %08lx\n", (unsigned long)(uintptr_t)GetModuleHandleA(NULL));
+    LOG("fault code=%08lX (info %lu %08lx, exc addr %08lx, DS=%04lx ES=%04lx SS=%04lx) at %s+0x%x (0x%08lx) bytes:", code,
+        (unsigned long)ep->ExceptionRecord->ExceptionInformation[0], (unsigned long)ep->ExceptionRecord->ExceptionInformation[1],
+        (unsigned long)(uintptr_t)ep->ExceptionRecord->ExceptionAddress, c->SegDs, c->SegEs, c->SegSs, reg, off, c->Eip);
     for (int i = 0; i < 12; i++) LOG(" %02X", ip[i]);
     LOG("\n  EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX ESI=%08lX EDI=%08lX EBP=%08lX ESP=%08lX\n",
         c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
     LOG("  stack:");
     for (int i = 0; i < 8; i++) { uint32_t v = ((uint32_t *)(uintptr_t)c->Esp)[i]; uint32_t o2; const char *r2 = region_of(v, &o2); LOG(" %08x(%s+%x)", v, r2, o2); }
+    { uint32_t o6, o7; const char *r6 = region_of(g_isr_ret, &o6), *r7 = region_of(g_isr_handler, &o7);
+      LOG("\n  last tick interrupted %s+0x%x, handler %s+0x%x, isr_active=%ld", r6, o6, r7, o7, (long)g_isr_active); }
+    if (getenv("STTNG_HOST_DUMPMEM")) {            /* STTNG_HOST_DUMPMEM=<hex addr>: hex dump 64 bytes at the fault */
+        uint32_t da = strtoul(getenv("STTNG_HOST_DUMPMEM"), NULL, 16);
+        if (!IsBadReadPtr((void *)(uintptr_t)da, 64)) { LOG("\n  mem %08x:", da); for (int i = 0; i < 64; i++) LOG("%s%02x", i % 16 ? " " : "\n   ", ((uint8_t *)(uintptr_t)da)[i]); }
+    }
+    LOG("\n  [ebp-0x20..]:");
+    if (c->Ebp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)(c->Ebp - 0x20), 0x20))
+        for (int i = 0; i < 8; i++) LOG(" %08x", ((uint32_t *)(uintptr_t)(c->Ebp - 0x20))[i]);
+    LOG("\n  [ebp..]:");
+    if (c->Ebp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)c->Ebp, 0x20))
+        for (int i = 0; i < 8; i++) { uint32_t v = ((uint32_t *)(uintptr_t)c->Ebp)[i]; uint32_t o2; const char *r2 = region_of(v, &o2); LOG(" %08x(%s+%x)", v, r2, o2); }
+    if (c->Ebp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)c->Ebp, 0x18)) {
+        uint32_t sp = ((uint32_t *)(uintptr_t)c->Ebp)[5];
+        if (sp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)sp, 0xC0)) {
+            LOG("\n  arg struct %08x:", sp);
+            for (int i = 0; i < 48; i++) LOG("%s%08x", i % 8 ? " " : "\n   ", ((uint32_t *)(uintptr_t)sp)[i]);
+        }
+    }
     LOG("\n  ebp chain:");
     for (uint32_t bp = c->Ebp, d = 0; d < 8 && bp >= 0x1000 && !IsBadReadPtr((void *)(uintptr_t)bp, 8); d++) {
         uint32_t ra = ((uint32_t *)(uintptr_t)bp)[1], o5; const char *r5 = region_of(ra, &o5); LOG(" %s+0x%x", r5, o5);

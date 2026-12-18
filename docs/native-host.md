@@ -153,9 +153,39 @@ crashes **deterministically** (after ~8 ticks) in drawing code at `obj1+0x150f2`
 `[ebp-4]` (a node pointer that should have been set by an earlier branch). Not yet diagnosed. The cause is data-dependent
 (something the game expected from a DOS/VBE call, a file read or an earlier stage), not the CPU.
 
-### Next
+### Next (superseded by milestone 5 below)
 1. Find why that drawing function sees an uninitialised node: check which earlier call it should have come from (callers of the
    function at obj1+0x14f98..0x15100 area) and which input (file contents, VBE info, timer value) differs from DOS.
 2. Display: copy the 64 KB window to a 640x480 surface on `4F05h` bank changes and at present time, show it with
    a GPU swap chain at the monitor rate (this is where the frame-rate unlock happens).
 3. Keyboard (INT 09h + port 60h) and mouse (INT 33h), then sound and movies.
+
+## Milestone 5 result: the drawing crash was a DOS/4G API detail
+
+The "uninitialised node" at `obj1+0x150f2` was not a game bug. The function walks a chunk list (`MASK`, `RGBP`, `COMP`,
+`POSN`, `TIME`... each `tag, size`) of `LEGALEZE.SPR` that the game streams into its buffer. Found by write-watching the node
+pointer (`STTNG_HOST_WATCH=<addr>`) and comparing the walked chunks with the file: the data in memory stopped matching the
+file, because **DOS/4G returns the full 32-bit byte count in EAX for `INT 21h AH=3Fh`** and the host returned only AX with the
+upper half cleared (a 0x32000-byte read came back as 0x2000). The loader then thought the read was short and everything
+after it was misaligned. `AH=40h` had the same problem. Both fixed.
+
+Fixes in this round (all in `host.c`):
+- `AH=3F/40`: full 32-bit EAX count.
+- DPMI `0501` blocks now come from a bump allocator at `0x30000000` so runs are comparable (and watchable).
+- `ES:[reg]` accesses through an invented ES selector (`movzx eax, es:[edi]` while reading VBE mode info) are emulated in the
+  VEH (common load/store forms), not just the disp32 patcher.
+- A tick delivered while the CPU is already raising an exception for the interrupted instruction replaces the context but
+  keeps the old exception record; the VEH now recognises the ISR stub and just continues, and the instruction re-faults.
+
+Debug aids added: `STTNG_HOST_WATCH=<hex addr>` (log every write to a dword), `STTNG_HOST_DUMPMEM=<hex addr>` (hex dump at
+a fault), `STTNG_HOST_NOTIMER=1` (no tick delivery), and a richer fault dump (locals, argument struct, last interrupted
+site).
+
+State now: the game runs past the legal screen (400+ ticks), switches to mode 111h (VBE 4F01 mode info answered), starts
+mode 101h again, opens `SAVEGAME.0` (and looks for `savegame.idx`, not present) and keeps running with no fault for
+600+ ticks. Nothing is displayed yet.
+
+### Next
+1. Display: copy the 64 KB window to a 640x480 surface on `4F05h` bank changes and at present time, show it with a GPU
+   swap chain at the monitor rate (this is where the frame-rate unlock happens).
+2. Keyboard (INT 09h + port 60h) and mouse (INT 33h), then sound and movies.
