@@ -380,10 +380,10 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 50 };
-/* Combat speed (percent): the game runs its tactical combat on its 72.8 Hz clock, and on the PCs of its day (or DOSBox) it
- * could not keep up, so combat ran in slow motion; natively it runs at full speed, where ships swing round in a fraction of a
- * second. While the tactical screen is up the host passes on only this share of the clock ticks. */
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 15 };
+/* Combat frame cap (frames per second, 0 = none): tactical turns and spins its ships a fixed step per frame it draws. On the
+ * PCs of its day (or DOSBox) that was perhaps 10-20 frames a second; natively it draws hundreds, and everything spins. While
+ * the tactical screen is up the host holds each new frame (the game redraws banks 0-3 in turn) back to its time slot. */
 static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
 static void opt_load(void)
@@ -398,8 +398,8 @@ static void opt_load(void)
     g_opt.volume = GetPrivateProfileIntA("audio", "volume", g_opt.volume, g_ini);
     g_opt.mute = GetPrivateProfileIntA("audio", "mute", g_opt.mute, g_ini);
     g_opt.intro = GetPrivateProfileIntA("game", "intro_movies", g_opt.intro, g_ini);
-    g_opt.combat = GetPrivateProfileIntA("game", "combat_speed", g_opt.combat, g_ini);
-    if (g_opt.combat < 10 || g_opt.combat > 100) g_opt.combat = 50;
+    g_opt.combat = GetPrivateProfileIntA("game", "combat_fps", g_opt.combat, g_ini);
+    if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 15;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
 }
@@ -409,7 +409,7 @@ static void opt_save(void)
 #define OPT_W(sec, key, val) (snprintf(v, sizeof v, "%d", (val)), WritePrivateProfileStringA(sec, key, v, g_ini))
     OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
-    OPT_W("game", "combat_speed", g_opt.combat);
+    OPT_W("game", "combat_fps", g_opt.combat);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -546,12 +546,26 @@ static unsigned g_pal_idx, g_pal_sub;
 static volatile int g_disp_started;
 static volatile unsigned g_frames_shown;
 
+/* Combat frame cap: is the switch to bank 0 (a new frame) early for its slot? Then the INT 10h is not done but retried a
+ * millisecond later (the game re-executes it), so clock ticks and other interrupts are still delivered while it waits. */
+static volatile int g_int_retry;
+static int combat_frame_early(unsigned nb)
+{
+    if (!(g_tactical && g_opt.combat && nb == 0 && g_bank != 0 && !g_paused)) return 0;
+    static LONGLONG next; LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+    LONGLONG per = f.QuadPart / g_opt.combat;
+    if (next - q.QuadPart > f.QuadPart / 4 || q.QuadPart - next > per) next = q.QuadPart;   /* first frame, or fell behind */
+    if (q.QuadPart < next) return 1;
+    next += per;
+    return 0;
+}
 static void disp_bank(unsigned nb)
 {
     if (nb > 15) nb = 15;
     InterlockedIncrement(&g_bank_seq);
     AcquireSRWLockExclusive(&g_bank_lock);
     { static int flog = -1; if (flog < 0) flog = getenv("STTNG_HOST_FRAMELOG") != NULL;
+      if (flog == 1 && g_tactical && nb != g_bank) { static int n; if (n++ < 400) LOG("  bank %u tick %u\n", nb, *(volatile uint32_t *)(uintptr_t)0x04149554u); }
       if (flog && nb == 0 && g_bank != 0) LOG("  frame tick %u\n", *(volatile uint32_t *)(uintptr_t)0x04149554u); }   /* game tick counter (obj2+0x69554) */
     { static int thr = -1; static DWORD t0; if (thr < 0) { const char *e = getenv("STTNG_HOST_THROTTLE"); thr = e ? atoi(e) : 0; t0 = GetTickCount(); }
       if (thr && nb == 0 && g_bank != 0 && GetTickCount() - t0 > 32000) Sleep(thr); }   /* testing: slow the game's drawing after 32 s */
@@ -757,8 +771,8 @@ static void menu_render(void)
     menu_button(dc, fbtn, OB_VOL, BX0, BY, BXM - 6, BY + 40, v, g_opt.volume > 0 && !g_opt.mute, g_menu_hover == OB_VOL);
     menu_button(dc, fbtn, OB_MUTE, BXM + 6, BY, BX1, BY + 40, mu, !g_opt.mute, g_menu_hover == OB_MUTE);
     menu_button(dc, fbtn, OB_INTRO, BX0, BY + 50, BXM - 6, BY + 90, in, g_opt.intro, g_menu_hover == OB_INTRO);
-    char cs[40]; snprintf(cs, sizeof cs, "COMBAT SPEED %d%%", g_opt.combat);
-    menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.combat < 100, g_menu_hover == OB_COMBAT);
+    char cs[40]; if (g_opt.combat) snprintf(cs, sizeof cs, "COMBAT FPS %d", g_opt.combat); else snprintf(cs, sizeof cs, "COMBAT FPS MAX");
+    menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.combat != 0, g_menu_hover == OB_COMBAT);
     menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + 140, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
     menu_button(dc, fbtn, OB_RESUME, BX1 - 160, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME);
     GdiFlush();
@@ -862,7 +876,7 @@ static void menu_action(int id)
     case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
-    case OB_COMBAT: g_opt.combat = g_opt.combat >= 100 ? 25 : g_opt.combat >= 75 ? 100 : g_opt.combat >= 50 ? 75 : g_opt.combat >= 35 ? 50 : 35; break;
+    case OB_COMBAT: g_opt.combat = g_opt.combat == 0 ? 10 : g_opt.combat < 15 ? 15 : g_opt.combat < 20 ? 20 : g_opt.combat < 30 ? 30 : g_opt.combat < 60 ? 60 : 0; break;
     case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
     case OB_RESUME: menu_open(0); return;          /* back to the game's own pause panel */
     default: return;
@@ -960,7 +974,9 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             }
             g_pause_shown = vm->bpp == 8 && pause_panel_visible(px);
             {   static int miss; int tv = vm->bpp == 8 && tactical_visible(px);  /* (a few frames' grace: the pointer may cover the label) */
-                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) g_tactical = 0; }
+                int was = g_tactical;
+                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) g_tactical = 0;
+                if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             if (g_paused) {
                 if (g_ovl_dirty) menu_render();
@@ -1164,8 +1180,6 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
         if (g_paused) continue;                                                  /* options panel open: the game's clock stands still */
-        if (g_tactical && g_opt.combat < 100) {                                  /* combat speed: pass on only that share of the ticks */
-            static int acc; acc += g_opt.combat; if (acc < 100) continue; acc -= 100; }
         if (g_pend_tick) g_ticks_skipped++;                                      /* the previous tick was never taken: coalesce, like a masked PIC */
         g_pend_tick = 1;
     }
@@ -1514,6 +1528,7 @@ static int dos_int(uint8_t n, CONTEXT *c)
             unsigned fn = ax & 0xFF;
             if (fn == 0x02) { LOG("  VBE 4F02 set mode %lx\n", c->Ebx & 0x7FFF); disp_set_mode(c->Ebx & 0x7FFF, !(c->Ebx & 0x8000)); SET_AX(c, 0x004F); return 1; }
             if (fn == 0x05) {                                            /* window position: bank switch */
+                if (!((c->Ebx >> 8) & 0xFF) && combat_frame_early(c->Edx & 0xFFFF)) { Sleep(1); g_int_retry = 1; return 1; }
                 if ((c->Ebx >> 8) & 0xFF) c->Edx = (c->Edx & ~0xFFFFu) | g_bank; else disp_bank(c->Edx & 0xFFFF);
                 SET_AX(c, 0x004F); return 1;
             }
@@ -1673,7 +1688,7 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
         if (same == 3) LOG("  (same INT site repeating...)\n");
         if (same < 3 && g_traps++ < 600)
             LOG("INT %02Xh at %s+0x%x  AX=%04lX BX=%08lX CX=%08lX DX=%08lX\n", n, reg, off, c->Eax & 0xFFFF, c->Ebx, c->Ecx, c->Edx);
-        if (dos_int(n, c)) { c->Eip += k + 2; return EXCEPTION_CONTINUE_EXECUTION; }
+        if (dos_int(n, c)) { if (g_int_retry) g_int_retry = 0; else c->Eip += k + 2; return EXCEPTION_CONTINUE_EXECUTION; }
         LOG("stopping at first unhandled interrupt (INT %02Xh AX=%04lX)\n", n, c->Eax & 0xFFFF);
         LOG("timer: %u ticks delivered to the game's INT 08h handler, %u skipped (PIT divisor %u)\n", g_ticks_delivered, g_ticks_skipped, (unsigned)g_pit_div);
         ExitProcess(10);
