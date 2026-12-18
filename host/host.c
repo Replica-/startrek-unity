@@ -380,10 +380,10 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 20 };
-/* Combat frame cap (frames per second, 0 = none): tactical turns and spins its ships a fixed step per frame it draws. On the
- * PCs of its day (or DOSBox) that was perhaps 10-20 frames a second; natively it draws hundreds, and everything spins. While
- * the tactical screen is up the host holds each new frame (the game redraws banks 0-3 in turn) back to its time slot. */
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100 };
+/* combat: frame cap for tactical (frames per second, 0 = none), ini only. The host holds each new tactical frame (the game
+ * redraws banks 0-3 in turn) back to its time slot. No longer needed for ship turning, which turn_scale ties to elapsed time.
+ * turn: TURN SPEED in percent; 100 = ships turn per second what they turned per frame at 20 frames a second. */
 static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
 static void opt_load(void)
@@ -398,8 +398,10 @@ static void opt_load(void)
     g_opt.volume = GetPrivateProfileIntA("audio", "volume", g_opt.volume, g_ini);
     g_opt.mute = GetPrivateProfileIntA("audio", "mute", g_opt.mute, g_ini);
     g_opt.intro = GetPrivateProfileIntA("game", "intro_movies", g_opt.intro, g_ini);
-    g_opt.combat = GetPrivateProfileIntA("game", "combat_fps", g_opt.combat, g_ini);
-    if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 20;
+    g_opt.combat = GetPrivateProfileIntA("game", "combat_fps_cap", g_opt.combat, g_ini);
+    if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 0;
+    g_opt.turn = GetPrivateProfileIntA("game", "turn_speed", g_opt.turn, g_ini);
+    if (g_opt.turn < 25 || g_opt.turn > 400) g_opt.turn = 100;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
 }
@@ -409,7 +411,7 @@ static void opt_save(void)
 #define OPT_W(sec, key, val) (snprintf(v, sizeof v, "%d", (val)), WritePrivateProfileStringA(sec, key, v, g_ini))
     OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
-    OPT_W("game", "combat_fps", g_opt.combat);
+    OPT_W("game", "combat_fps_cap", g_opt.combat); OPT_W("game", "turn_speed", g_opt.turn);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -549,6 +551,39 @@ static volatile unsigned g_frames_shown;
 /* Combat frame cap: is the switch to bank 0 (a new frame) early for its slot? Then the INT 10h is not done but retried a
  * millisecond later (the game re-executes it), so clock ticks and other interrupts are still delivered while it waits. */
 static volatile int g_int_retry;
+static volatile int g_hw_n, g_hw_reset; static volatile uint32_t g_hw_addr[4], g_hw_hits[4];   /* testing: hardware write breakpoints */
+static void watch_angles(void)          /* "ms:A:": move the breakpoints to the angles (+0xc..+0x14) of the busiest matrix's object */
+{
+    int b = 0; for (int i = 1; i < g_hw_n; i++) if (g_hw_hits[i] > g_hw_hits[b]) b = i;
+    uint32_t m = g_hw_addr[b];
+    LOG("watching angles of the object at %08x (matrix %08x, %u hits): %08x %08x %08x = %08x %08x %08x\n", m - 0x1c, m, g_hw_hits[b],
+        m - 0x10, m - 0xc, m - 8, *(uint32_t *)(uintptr_t)(m - 0x10), *(uint32_t *)(uintptr_t)(m - 0xc), *(uint32_t *)(uintptr_t)(m - 8));
+    g_hw_addr[0] = m - 0x10; g_hw_addr[1] = m - 0xc; g_hw_addr[2] = m - 8; g_hw_hits[0] = g_hw_hits[1] = g_hw_hits[2] = 0; g_hw_n = 3; g_hw_reset = 1;
+}
+/* Testing: find 3D objects' orientation matrices (9 floats, orthonormal, its transpose 0x30 bytes later) in the DPMI blocks,
+ * log them, and put hardware write breakpoints on the first element of up to four that are not axis-aligned. */
+static void find_matrices(void)
+{
+    int n = 0;
+    for (uint32_t a = 0x30000000u; a + 0x60 < g_dpmi_next; a += 4) {
+        if ((a & 0xFFF) == 0) { MEMORY_BASIC_INFORMATION mi; VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi);
+            if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) { a += 0xFFC; continue; } }
+        if ((a & 0xFFF) > 0xFA0) { MEMORY_BASIC_INFORMATION mi; VirtualQuery((void *)(uintptr_t)((a + 0x1000) & ~0xFFFu), &mi, sizeof mi);
+            if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue; }   /* the read would cross into it */
+        const float *m = (const float *)(uintptr_t)a, *t = m + 12;
+        int ok = 1, skew = 0;
+        for (int i = 0; i < 9 && ok; i++) { float v = m[i]; if (!(v >= -1.001f && v <= 1.001f)) ok = 0; else if (i % 4 && (v > 0.05f || v < -0.05f)) skew = 1; }
+        if (!ok || !skew) continue;
+        for (int r = 0; r < 3 && ok; r++) { float l = m[r*3]*m[r*3] + m[r*3+1]*m[r*3+1] + m[r*3+2]*m[r*3+2]; if (l < 0.99f || l > 1.01f) ok = 0; }
+        for (int i = 0; i < 3 && ok; i++) for (int j = 0; j < 3 && ok; j++) if (t[i*3+j] != m[j*3+i]) ok = 0;
+        if (!ok) continue;
+        const float *p = (const float *)(uintptr_t)(a - 0x1c);
+        LOG("matrix at %08x  pos %.1f %.1f %.1f  row0 %.3f %.3f %.3f\n", a, p[0], p[1], p[2], m[0], m[1], m[2]);
+        if (n < 4) g_hw_addr[n++] = a;
+        a += 0x5c;
+    }
+    g_hw_n = n;
+}
 static int combat_frame_early(unsigned nb)
 {
     if (!(g_tactical && g_opt.combat && nb == 0 && g_bank != 0 && !g_paused)) return 0;
@@ -613,11 +648,33 @@ static void input_script(void)
         unsigned ms = 0; char kind = 0; int a = 0, b = 0, c2 = 0, n = 0;
         if (sscanf(sp, "%u:%c:%n", &ms, &kind, &n) < 2) { sp = NULL; break; }
         if (GetTickCount() - t0 < ms) break;
+        if (kind == 'T') {                          /* "ms:T:": wait for the tactical screen, then count later times from here */
+            if (!g_tactical) break;
+            t0 = GetTickCount() - ms;
+        }
         sp += n;
         if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
         else if (kind == 'w') { sscanf(sp, "%d%n", &a, &n); wig_until = GetTickCount() + a; }
         else if (kind == 'c') { unsigned fn = 0, arg = 0; sscanf(sp, "%x:%x%n", &fn, &arg, &n); g_call_fn = g_obj[0].base + fn; g_call_arg = g_obj[1].base + arg; g_call_pend = 1; }
         else if (kind == 'o') { menu_open(!g_paused); n = 0; }
+        else if (kind == 'd') {                     /* "ms:d:": dump obj2 and the DPMI blocks (0x30000000 up) to STTNG_HOST_DUMPDIR */
+            n = 0; const char *dd = getenv("STTNG_HOST_DUMPDIR"); char fn[MAX_PATH];
+            snprintf(fn, sizeof fn, "%s\\mem_%u.bin", dd ? dd : ".", ms);
+            FILE *f = fopen(fn, "wb");
+            if (f) {
+                static uint8_t zero[0x1000];
+                fwrite((void *)(uintptr_t)g_obj[1].base, 1, g_obj[1].vsize, f);
+                for (uint32_t a = 0x30000000u; a < g_dpmi_next; a += 0x1000) {
+                    MEMORY_BASIC_INFORMATION mi; VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi);
+                    fwrite(mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ? (void *)(uintptr_t)a : zero, 1, 0x1000, f);
+                }
+                fclose(f);
+                LOG("dumped %s: obj2 %u bytes, then 0x30000000-0x%08x\n", fn, g_obj[1].vsize, g_dpmi_next);
+            }
+        }
+        else if (kind == 'T') n = 0;
+        else if (kind == 'M') { n = 0; find_matrices(); }
+        else if (kind == 'A') { n = 0; watch_angles(); }
         else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); if (!menu_pointer(a, b, c2)) input_mouse(a, b, c2); }
         sp += n; if (*sp == ';') sp++;
         LOG("script input: %c at %ums\n", kind, ms);
@@ -771,8 +828,8 @@ static void menu_render(void)
     menu_button(dc, fbtn, OB_VOL, BX0, BY, BXM - 6, BY + 40, v, g_opt.volume > 0 && !g_opt.mute, g_menu_hover == OB_VOL);
     menu_button(dc, fbtn, OB_MUTE, BXM + 6, BY, BX1, BY + 40, mu, !g_opt.mute, g_menu_hover == OB_MUTE);
     menu_button(dc, fbtn, OB_INTRO, BX0, BY + 50, BXM - 6, BY + 90, in, g_opt.intro, g_menu_hover == OB_INTRO);
-    char cs[40]; if (g_opt.combat) snprintf(cs, sizeof cs, "COMBAT FPS %d", g_opt.combat); else snprintf(cs, sizeof cs, "COMBAT FPS MAX");
-    menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.combat != 0, g_menu_hover == OB_COMBAT);
+    char cs[40]; snprintf(cs, sizeof cs, "TURN SPEED %d%%", g_opt.turn);
+    menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.turn != 100, g_menu_hover == OB_COMBAT);
     menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + 140, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
     menu_button(dc, fbtn, OB_RESUME, BX1 - 160, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME);
     GdiFlush();
@@ -876,7 +933,7 @@ static void menu_action(int id)
     case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
-    case OB_COMBAT: g_opt.combat = g_opt.combat == 0 ? 10 : g_opt.combat < 15 ? 15 : g_opt.combat < 20 ? 20 : g_opt.combat < 30 ? 30 : g_opt.combat < 60 ? 60 : 0; break;
+    case OB_COMBAT: g_opt.turn = g_opt.turn < 50 ? 50 : g_opt.turn < 75 ? 75 : g_opt.turn < 100 ? 100 : g_opt.turn < 150 ? 150 : g_opt.turn < 200 ? 200 : 25; break;
     case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
     case OB_RESUME: menu_open(0); return;          /* back to the game's own pause panel */
     default: return;
@@ -1000,7 +1057,10 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             }
             const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
             static int every = -1; if (every < 0) { const char *e = getenv("STTNG_HOST_SHOTEVERY"); every = e ? atoi(e) : 120; if (every < 1) every = 120; }
-            if (shot && (g_frames_shown % every == 0 && g_frames_shown <= (unsigned)every * (every == 120 ? 60 : 400))) {
+            static int from = -1; if (from < 0) { const char *e = getenv("STTNG_HOST_SHOTFROM"); from = e ? atoi(e) : 0; }   /* first frame to save */
+            static int taconly = -1; if (taconly < 0) taconly = getenv("STTNG_HOST_SHOTTAC") != NULL;   /* only while tactical is up */
+            static unsigned nsaved;
+            if (shot && (!taconly || g_tactical) && g_frames_shown % every == 0 && g_frames_shown >= (unsigned)from && nsaved++ < (taconly ? 3000u : every == 120 ? 60u : 400u)) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
@@ -1169,8 +1229,8 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         }
         QueryPerformanceCounter(&now);
         if (now.QuadPart - next.QuadPart > f.QuadPart / 5) next = now;           /* fell far behind: resync */
-        {   static LONGLONG last; static int smp = -1; if (smp < 0) smp = getenv("STTNG_HOST_SAMPLE") != NULL;
-            if (smp && now.QuadPart - last > f.QuadPart / 2) {        /* debugging: where is the game thread? */
+        {   static LONGLONG last; static int smp = -1; if (smp < 0) { const char *e = getenv("STTNG_HOST_SAMPLE"); smp = e ? (atoi(e) > 0 ? atoi(e) : 500) : 0; }
+            if (smp && now.QuadPart - last > f.QuadPart * smp / 1000) {   /* debugging: where is the game thread? (every N ms) */
                 last = now.QuadPart; CONTEXT sx; sx.ContextFlags = CONTEXT_CONTROL;
                 SuspendThread(g_main_thread);                           /* no LOG while suspended: the game thread may hold the log lock */
                 BOOL got = GetThreadContext(g_main_thread, &sx);
@@ -1607,6 +1667,27 @@ static int dos_int(uint8_t n, CONTEXT *c)
     return 0;
 }
 
+/* The INT3 at obj1+0x7c1e4 (ship update, see the patch at start-up): scale the frame's three turn amounts by the elapsed time
+ * so that a ship turns per second what it turned per frame at 20 frames a second (times the TURN SPEED option), keep each
+ * ship's rounding remainder so slow turns at high frame rates are not lost, store them where the game would, and continue
+ * after the game's own rounding code. */
+static void turn_scale(CONTEXT *c)
+{
+    static struct { uint32_t obj; float res[3]; } tab[64]; static unsigned next;
+    uint32_t obj = *(uint32_t *)(uintptr_t)(c->Ebp - 0x14);
+    float dt = *(float *)(uintptr_t)(c->Ebp - 0x24);                     /* seconds since this ship's last update (game clock) */
+    float k = dt * 20.0f * (float)g_opt.turn / 100.0f;
+    static const int src[3] = { 4, 0xc, 8 };
+    int s = -1; for (int i = 0; i < 64; i++) if (tab[i].obj == obj) { s = i; break; }
+    if (s < 0) { s = next++ & 63; tab[s].obj = obj; tab[s].res[0] = tab[s].res[1] = tab[s].res[2] = 0; }
+    for (int i = 0; i < 3; i++) {
+        float t = *(float *)(uintptr_t)(c->Ebp - src[i]) * k + tab[s].res[i];
+        int o = (int)lrintf(t);
+        tab[s].res[i] = t - (float)o;
+        *(int32_t *)(uintptr_t)(obj + 0x18 + 4 * i) = o;
+    }
+    c->Eip = g_obj[0].base + 0x7c20e;
+}
 static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
 {
     CONTEXT *c = ep->ContextRecord;
@@ -1868,6 +1949,28 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     static struct { DWORD code, eip, esp, fl, exaddr, nest; } ring[32]; static unsigned rn; static volatile LONG depth;
     { unsigned i = rn++ & 31; ring[i].code = ep->ExceptionRecord->ExceptionCode; ring[i].eip = c->Eip; ring[i].esp = c->Esp; ring[i].fl = c->EFlags;
       ring[i].exaddr = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress; ring[i].nest = depth; }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x7c1e4) {
+        turn_scale(c); deliver_pending(c); return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_hw_n) {                                                   /* testing: hardware write breakpoints (script "ms:M:") */
+        if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && (c->Dr6 & 0xF)) {
+            static unsigned logged; uint32_t wo; const char *wr = region_of(c->Eip, &wo);
+            if (g_hw_reset) { g_hw_reset = 0; logged = 0; }
+            for (int i = 0; i < 4; i++) if ((c->Dr6 >> i) & 1)
+                if (g_hw_hits[i]++, logged++ < 3000) {
+                    char st[160]; int sn = 0; const uint32_t *sp = (const uint32_t *)(uintptr_t)c->Esp;   /* code addresses on the stack */
+                    for (int k = 0; k < 64 && sn < 140; k++) { uint32_t v = sp[k]; if (v - g_obj[0].base < g_obj[0].vsize) sn += snprintf(st + sn, sizeof st - sn, " %x", v - g_obj[0].base); }
+                    st[sn] = 0;
+                    LOG("HWBP %d [%08x] written, next ins %s+0x%x  now %08x  stack:%s\n", i, g_hw_addr[i], wr, wo, *(uint32_t *)(uintptr_t)g_hw_addr[i], st);
+                }
+            int bs = (c->Dr6 & 0x4000) != 0; c->Dr6 = 0;
+            if (!bs) return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        c->ContextFlags |= CONTEXT_DEBUG_REGISTERS;                 /* (re)install them in whatever context resumes the game */
+        DWORD dr7 = 0;
+        for (int i = 0; i < g_hw_n; i++) dr7 |= (1u << (2 * i)) | (0xDu << (16 + 4 * i));   /* local enable, write, 4 bytes */
+        c->Dr0 = g_hw_addr[0]; c->Dr1 = g_hw_addr[1]; c->Dr2 = g_hw_addr[2]; c->Dr3 = g_hw_addr[3]; c->Dr7 = dr7;
+    }
     static int xstats = -1; if (xstats < 0) xstats = getenv("STTNG_HOST_XSTATS") != NULL;
     if (xstats) {                                                   /* testing: once a second, the most frequent exception sites */
         enum { XS = 4096 }; static struct { DWORD code, eip, n; } tab[XS]; static DWORD t0, total;
@@ -2060,6 +2163,15 @@ int main(int argc, char **argv)
             *(int32_t *)(cs + 1) = (int32_t)((uint32_t)(uintptr_t)stub - ((uint32_t)(uintptr_t)cs + 5));
             LOG("movies: %d .FVF files will be registered with the game's resource table\n", cnt);
         } else LOG("warning: expected call obj1+0x3c2e at obj1+0x3c13; movies stay unavailable\n");
+    }
+    {   /* Ship turning in tactical: the ship update (obj1+0x7bc6a) moves ships by elapsed time but turns them a fixed step per
+         * call, i.e. per frame drawn. At obj1+0x7c1e4 the three turn amounts (floats at [ebp-4], [ebp-0xc], [ebp-8]) are about
+         * to be rounded into the ship's +0x18..+0x20; an INT3 there lets the host scale them by the elapsed time the update
+         * already has ([ebp-0x24], seconds), so ships turn at the same speed at any frame rate (see turn_scale). */
+        static const uint8_t want[] = { 0x8B, 0x45, 0xEC, 0xD9, 0x45, 0xFC, 0xE8 };
+        uint8_t *tp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x7c1e4);
+        if (!memcmp(tp, want, sizeof want)) { tp[0] = 0xCC; LOG("turning: ship turns scaled by elapsed time (obj1+0x7c1e4)\n"); }
+        else LOG("warning: unexpected bytes at obj1+0x7c1e4; ship turning stays tied to the frame rate\n");
     }
     g_code_snap = malloc(g_obj[0].vsize);
     if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);

@@ -365,12 +365,22 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - Crash on the TACTICAL button: a REP MOVSD (obj1+0x6629) read 3 bytes past the end of a DPMI 0501 block into the next,
   uncommitted page. DOS has memory there, so the game never noticed. Each block is now backed up to a 64 KB boundary with
   at least 64 KB to spare after its end.
-- **Combat frame cap.** Ships in tactical spin far too fast. Slowing the game clock (a first attempt: passing on only a share
-  of the 72.8 Hz ticks while tactical is up) changed nothing: at 25 % the view turned frame for frame as at 100 %. Tactical
-  turns and spins a fixed step per frame it draws, and natively it draws hundreds a second (it redraws banks 0-3 in turn, about
-  a dozen times per clock tick), against perhaps 10-20 on the PCs of its day or in DOSBox. While the tactical screen is up
-  (recognised by 48 pixels of its top bar, `g_tac_sig`), a switch to bank 0 (a new frame) that comes before its time slot is
-  not done: the INT 10h is left to be retried a millisecond later, so clock ticks are still delivered while the frame waits.
-  COMBAT FPS in the options panel (10/15/20/30/60/MAX, default 20), `[game] combat_fps` in the ini.
+- **Ship turning tied to elapsed time.** Ships in tactical spun far too fast. Slowing the game clock changed nothing; a frame
+  cap helped but made everything sluggish. The cause, found with hardware write breakpoints on a ship's orientation:
+  - The ship update at obj1+0x7bc6a moves ships by elapsed time (`[ebp-0x24]` = ticks since the ship's last update / 291.3,
+    capped at 0x246 ticks), but turns them by a fixed amount per call: the three turn amounts (floats `[ebp-4]`, `[ebp-0xc]`,
+    `[ebp-8]`, the control-input rates at ship+0x12c+0x34 times a speed table) are rounded into ship+0x18..+0x20, and
+    obj1+0x7e3f7 applies them to the angles (ship+0x24..+0x2c, 14-bit, 0x4000 = 360 degrees) once per frame.
+  - The host puts an INT3 at obj1+0x7c1e4, where those floats are ready, scales them by `dt * 20 * turn_speed / 100`
+    (a ship turns per second what it turned per frame at 20 frames a second), keeps each ship's rounding remainder (an angle
+    unit is 0.022 degrees and would round away at high frame rates), stores them and continues at obj1+0x7c20e.
+  - Measured while holding the up arrow (DELEGATE off): 79 degrees/s uncapped against 61 at a 20 fps cap, where before it
+    was several times faster; the rest is probably the input rates ramping up per frame while a key is held.
+  - TURN SPEED in the options panel (25/50/75/100/150/200 %, `[game] turn_speed`). The frame cap stays, off by default, as
+    `[game] combat_fps_cap` in the ini only.
+- Test helpers for this: script steps `ms:T:` (wait for the tactical screen, then count later times from there), `ms:d:`
+  (dump obj2 and the DPMI blocks to `STTNG_HOST_DUMPDIR`), `ms:M:` (find orientation matrices, hardware write breakpoints on
+  four), `ms:A:` (move them to the busiest object's angles); `STTNG_HOST_SHOTTAC` (screenshots only in tactical),
+  `STTNG_HOST_SHOTFROM`, `STTNG_HOST_SAMPLE=<ms>`. In tactical, turning with the arrow keys needs DELEGATE off.
 - Test helpers: `STTNG_HOST_PORTLOG` (port reads), `STTNG_HOST_FRAMELOG` (game clock at each frame start),
   `STTNG_HOST_THROTTLE=<ms>` (slow the game's drawing after 32 s); saved shots log the game clock.
