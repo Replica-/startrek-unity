@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <mmsystem.h>
+#include <math.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -366,6 +367,7 @@ static struct Voice {
     volatile uint32_t done;                                     /* bytes of earlier buffers played since StartSample (GetPosition) */
     int bits8;                                                  /* 8-bit unsigned PCM (the movies) instead of 16-bit signed */
     uint32_t lastpos;                                           /* last GetPosition answer (kept monotonic) */
+    int early;                                                  /* movie stream: refill callback already asked for this buffer */
 } g_voice[SND_VOICES];
 static volatile uint32_t g_sq[64][2]; static volatile unsigned g_sq_head, g_sq_tail;      /* pending (slot, source) callbacks */
 static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
@@ -402,6 +404,28 @@ static void opt_save(void)
 }
 static volatile uint32_t g_mixed_frames;                        /* 44.1 kHz frames mixed so far (ahead of what is audible) */
 static HWAVEOUT g_wo;
+/* Output frames heard so far, smooth: the performance counter, corrected towards waveOut's position (or, without a device,
+ * the mixer's count) by 1/16 of the error every 5 ms; snaps if more than 100 ms off. */
+static double snd_heard_frames(void)
+{
+    static LONG lock; static double base; static LONGLONG bq, lastq; static double fq, last;
+    while (InterlockedExchange(&lock, 1)) YieldProcessor();
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    if (!fq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); fq = (double)f.QuadPart; bq = q.QuadPart; base = g_mixed_frames; }
+    double est = base + (q.QuadPart - bq) / fq * 44100.0;
+    if (q.QuadPart - lastq > (LONGLONG)(fq / 200)) {
+        lastq = q.QuadPart; double truth = -1; MMTIME mt; mt.wType = TIME_SAMPLES;
+        if (g_wo) { if (waveOutGetPosition(g_wo, &mt, sizeof mt) == MMSYSERR_NOERROR && mt.wType == TIME_SAMPLES) truth = (double)mt.u.sample; }
+        else truth = (double)g_mixed_frames;
+        if (truth >= 0) { double err = truth - est; if (err > 4410 || err < -4410) { base = truth; bq = q.QuadPart; est = truth; }
+                          else { base += err / 16; est += err / 16; } }
+    }
+    if (est > g_mixed_frames) est = g_mixed_frames;
+    if (est < last) est = last;
+    last = est;
+    InterlockedExchange(&lock, 0);
+    return est;
+}
 static void snd_mix(int16_t *out, int frames)
 {
     g_mixed_frames += frames;
@@ -410,10 +434,14 @@ static void snd_mix(int16_t *out, int frames)
         for (int v = 0; v < SND_VOICES; v++) {
             struct Voice *s = &g_voice[v]; if (!s->active) continue;
             uint32_t n = s->bits8 ? s->len : s->len / 2; uint32_t ip = (uint32_t)(s->pos >> 16);
+            /* Movie sound comes in 2 KB pieces and the game only queues the next one from the callback: ask ~25 ms before the
+             * end, or each piece ends in a gap while the game refills (an audible ~10 Hz crackle). The movie ring is much larger
+             * than one piece, so the tail being played is not overwritten. */
+            if (s->bits8 && s->cb && !s->early && !s->starved && s->nn == 0 && n - ip < 560) { snd_queue(v, s->toggle); s->toggle ^= 1; s->early = 1; }
             if (s->starved || ip >= n) {                      /* the current buffer is finished */
-                if (!s->starved) { if (s->cb) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; s->done += s->len; }
+                if (!s->starved) { if (s->cb && !s->early) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; s->done += s->len; s->early = 0; }
                 if (s->nn > 0) { s->data = s->ndata[0]; s->len = s->nlen[0]; s->ndata[0] = s->ndata[1]; s->nlen[0] = s->nlen[1]; s->nn--;
-                                 s->pos = 0; s->starved = 0; n = s->bits8 ? s->len : s->len / 2; ip = 0; }
+                                 s->pos = 0; s->starved = 0; s->early = 0; n = s->bits8 ? s->len : s->len / 2; ip = 0; }
                 else if (s->cb) continue;                    /* streaming voice waiting for its next buffer: silence */
                 else { s->active = 0; continue; }
             }
@@ -434,7 +462,7 @@ static void snd_mix(int16_t *out, int frames)
             uint64_t np = s->pos + (0x10000ull / 2);          /* 22050 -> 44100: half a source sample per output frame */
             s->pos = np;
         }
-        acc = g_opt.mute ? 0 : acc * g_opt.volume / 100;
+        acc = acc * g_opt.volume / 100;
         if (acc > 32767) acc = 32767; else if (acc < -32768) acc = -32768;
         out[2 * f] = out[2 * f + 1] = (int16_t)acc;
     }
@@ -442,13 +470,18 @@ static void snd_mix(int16_t *out, int frames)
 static DWORD WINAPI snd_thread(LPVOID unused)
 {
     (void)unused;
-    enum { NBUF = 4, FRAMES = 1024 };
+    /* Small buffers, refilled as soon as the device returns one (event callback): the mixer stays only ~25 ms ahead of the
+     * speaker. The movie player reads its sound from the file in step with the clock it gets from GetPosition, so a mixer far
+     * ahead of what is heard runs its 2 KB stream dry (gaps in the sound, movies at ~85% speed). */
+    enum { NBUF = 4, FRAMES = 288 };
+    timeBeginPeriod(1);
+    HANDLE wev = CreateEventA(NULL, FALSE, FALSE, NULL);
     static int16_t bufs[NBUF][FRAMES * 2]; WAVEHDR hdr[NBUF]; HWAVEOUT wo = NULL;
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
     const char *wavpath = getenv("STTNG_HOST_WAV"); FILE *wav = wavpath ? fopen(wavpath, "wb") : NULL; uint32_t wavbytes = 0;
     if (wav) { uint8_t h[44] = { 'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,0x44,0xAC,0,0,0x10,0xB1,2,0,4,0,16,0,'d','a','t','a' }; fwrite(h, 1, 44, wav); }
     /* STTNG_HOST_MUTE=1: no audio device (tests); the voices still advance in real time and STTNG_HOST_WAV still records */
-    MMRESULT mr = getenv("STTNG_HOST_MUTE") ? MMSYSERR_NODRIVER : waveOutOpen(&wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+    MMRESULT mr = getenv("STTNG_HOST_MUTE") ? MMSYSERR_NODRIVER : waveOutOpen(&wo, WAVE_MAPPER, &wf, (DWORD_PTR)wev, 0, CALLBACK_EVENT);
     if (mr != MMSYSERR_NOERROR) { LOG("sound: no audio device (waveOutOpen %u)%s\n", mr, wav ? ", writing the WAV only" : ""); wo = NULL; }
     g_wo = wo;
     memset(hdr, 0, sizeof hdr);
@@ -456,10 +489,14 @@ static DWORD WINAPI snd_thread(LPVOID unused)
     LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0); double owed = 0;
     for (;;) {
         if (wo) {
-            int did = 0;
+            int did = 0, ndone = 0;
+            for (int i = 0; i < NBUF; i++) ndone += !!(hdr[i].dwFlags & WHDR_DONE);
+            if (ndone == NBUF) { static unsigned nu; if (nu++ < 20 || !(nu & 255)) LOG("sound: device ran dry (%u times)\n", nu); }
             for (int i = 0; i < NBUF; i++) if (hdr[i].dwFlags & WHDR_DONE) { snd_mix(bufs[i], FRAMES); hdr[i].dwFlags &= ~WHDR_DONE;
-                if (wav) { fwrite(bufs[i], 4, FRAMES, wav); wavbytes += FRAMES * 4; } waveOutWrite(wo, &hdr[i], sizeof hdr[i]); did = 1; }
-            if (!did) Sleep(4);
+                if (wav) { fwrite(bufs[i], 4, FRAMES, wav); wavbytes += FRAMES * 4; }
+                if (g_opt.mute) memset(bufs[i], 0, sizeof bufs[i]);        /* muted after the WAV copy, so tests can record silently */
+                waveOutWrite(wo, &hdr[i], sizeof hdr[i]); did = 1; }
+            if (!did) WaitForSingleObject(wev, 3);
         } else {                                          /* no device: still advance the voices in real time so the game's streaming keeps working */
             QueryPerformanceCounter(&q1); owed += (double)(q1.QuadPart - q0.QuadPart) / fq.QuadPart * 44100; q0 = q1;
             enum { SMALL = 64 };                          /* small steps: the movie clock (GetPosition) moves smoothly */
@@ -479,7 +516,8 @@ static DWORD WINAPI snd_thread(LPVOID unused)
 static uint8_t g_fb[FB_SIZE];
 static volatile unsigned g_bank;
 static volatile LONG64 g_bank_time;                    /* QPC time of the last bank switch */
-static volatile LONG g_bank_seq;                       /* odd while a bank switch is copying (the presenter retries its snapshot) */
+static volatile LONG g_bank_seq;
+static SRWLOCK g_bank_lock = SRWLOCK_INIT;             /* a bank switch and the presenter's snapshot never overlap */                       /* odd while a bank switch is copying (the presenter retries its snapshot) */
 static uint8_t g_pal[256][3];                          /* 6-bit VGA DAC values */
 static unsigned g_pal_idx, g_pal_sub;
 static volatile int g_disp_started;
@@ -489,9 +527,13 @@ static void disp_bank(unsigned nb)
 {
     if (nb > 15) nb = 15;
     InterlockedIncrement(&g_bank_seq);
-    memcpy(g_fb + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);
-    memcpy((void *)(uintptr_t)VIDEO_BASE, g_fb + nb * 0x10000, 0x10000);
-    g_bank = nb;
+    AcquireSRWLockExclusive(&g_bank_lock);
+    if (nb != g_bank) {                                  /* re-selecting the mapped bank (the pointer code does it all the time) is a no-op */
+        memcpy(g_fb + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);
+        memcpy((void *)(uintptr_t)VIDEO_BASE, g_fb + nb * 0x10000, 0x10000);
+        g_bank = nb;
+    }
+    ReleaseSRWLockExclusive(&g_bank_lock);
     { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_bank_time = q.QuadPart; }
     InterlockedIncrement(&g_bank_seq);
 }
@@ -523,12 +565,15 @@ static void input_script(void)
 {
     static const char *sp; static DWORD t0; static int init;
     if (!init) { init = 1; sp = getenv("STTNG_HOST_SCRIPT"); t0 = GetTickCount(); }
+    static DWORD wig_until;                                         /* "ms:w:duration": circle the mouse on every presenter frame */
+    if (wig_until && GetTickCount() < wig_until) { double a = GetTickCount() / 150.0; input_mouse((int)(320 + 250 * cos(a)), (int)(220 + 180 * sin(a)), 0); }
     while (sp && *sp) {
         unsigned ms = 0; char kind = 0; int a = 0, b = 0, c2 = 0, n = 0;
         if (sscanf(sp, "%u:%c:%n", &ms, &kind, &n) < 2) { sp = NULL; break; }
         if (GetTickCount() - t0 < ms) break;
         sp += n;
         if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
+        else if (kind == 'w') { sscanf(sp, "%d%n", &a, &n); wig_until = GetTickCount() + a; }
         else if (kind == 'c') { unsigned fn = 0, arg = 0; sscanf(sp, "%x:%x%n", &fn, &arg, &n); g_call_fn = g_obj[0].base + fn; g_call_arg = g_obj[1].base + arg; g_call_pend = 1; }
         else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); input_mouse(a, b, c2); }
         sp += n; if (*sp == ';') sp++;
@@ -674,23 +719,18 @@ static DWORD WINAPI disp_thread(LPVOID unused)
         input_script();
         const VMODE *vm = find_mode(g_cur_mode);
         if (vm) {
-            /* The game switches banks all the time (the mouse cursor, movie frames): a snapshot taken across a switch would paste
-             * one bank's window over another's. Retry until no switch happened during the copy. */
+            /* The game switches banks all the time (the mouse pointer, movie frames): a snapshot taken across a switch pastes one
+             * bank's window over another's (a strip of the picture repeated lower down). The lock keeps switches out meanwhile. */
             /* A movie frame or a screen update is written bank after bank: wait (up to 12 ms) until the game has not switched
              * banks for 2 ms, so the picture shown is a finished one rather than half old, half new. */
             { LARGE_INTEGER fq, q0, q; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0);
               for (;;) { QueryPerformanceCounter(&q);
                   if (q.QuadPart - g_bank_time > fq.QuadPart / 500 || q.QuadPart - q0.QuadPart > fq.QuadPart * 12 / 1000) break;
                   Sleep(0); } }
-            for (int tries = 0; tries < 20; tries++) {
-                LONG s0 = g_bank_seq; MemoryBarrier();
-                if (s0 & 1) { YieldProcessor(); continue; }
-                unsigned bank = g_bank;
-                memcpy(snap, g_fb, sizeof snap);
-                memcpy(snap + bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);  /* the live window is the current bank */
-                MemoryBarrier();
-                if (g_bank_seq == s0) break;
-            }
+            AcquireSRWLockShared(&g_bank_lock);
+            memcpy(snap, g_fb, sizeof snap);
+            memcpy(snap + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);    /* the live window is the current bank */
+            ReleaseSRWLockShared(&g_bank_lock);
             if (vm->bpp == 8) {
                 for (int i = 0; i < 640 * 480; i++) { const uint8_t *p = g_pal[snap[i]]; px[i] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
             } else {
@@ -707,10 +747,13 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             g_frames_shown++;
             if (getenv("STTNG_HOST_PRESENTSTATS")) {             /* testing: log the time of every present whose picture changed */
                 static uint32_t lasth; uint32_t h = 2166136261u; for (int i = 0; i < 640 * 480; i += 7) h = (h ^ px[i]) * 16777619u;
-                if (h != lasth) { lasth = h; LOG("present changed t=%lu mode %x\n", GetTickCount(), g_cur_mode); }
+                static unsigned loops; loops++;
+                if (h != lasth) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+                    lasth = h; LOG("present changed t=%.1f mode %x loops %u\n", q.QuadPart * 1000.0 / f.QuadPart, g_cur_mode, loops); loops = 0; }
             }
             const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
-            if (shot && (g_frames_shown % 120 == 0 && g_frames_shown <= 120 * 60)) {
+            static int every = -1; if (every < 0) { const char *e = getenv("STTNG_HOST_SHOTEVERY"); every = e ? atoi(e) : 120; if (every < 1) every = 120; }
+            if (shot && (g_frames_shown % every == 0 && g_frames_shown <= (unsigned)every * (every == 120 ? 60 : 400))) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
@@ -1144,7 +1187,7 @@ static int hmi_call(CONTEXT *c)
                 *(const uint32_t *)(st + 0x20), *(const uint32_t *)(st + 0x24), *(const uint32_t *)(st + 0x2c)); }
         if (slot < 0 || len < 4) { c->Eax = slot < 0 ? 0xFFFFFFFFu : 0; return 1; }
         struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
-        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0; v->lastpos = 0;
+        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0; v->lastpos = 0; v->early = 0;
         v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4200);        /* flags: music 0x300 and effects 0x4110 are 16-bit, movies (0x100) 8-bit */
         v->active = 1;
         c->Eax = slot; return 1;
@@ -1161,15 +1204,17 @@ static int hmi_call(CONTEXT *c)
     if (!strcmp(nm, "GetPosition")) { /* bytes played since StartSample: the movie player derives its frame clock from it */
         struct Voice *v = a[2] < SND_VOICES ? &g_voice[a[2]] : NULL;
         c->Eax = v && v->active ? v->done + (v->starved ? 0 : (uint32_t)((v->pos >> 16) * (v->bits8 ? 1 : 2))) : 0;
-        if (v && v->active) {
-            /* The mixer runs ahead of the speaker by the queued buffers and moves in 23 ms steps: report what has actually been
-             * heard (waveOut's play position), so the movie clock is smooth and in sync with the sound. Never go backwards. */
-            MMTIME mt; mt.wType = TIME_SAMPLES; uint32_t lag = 0;
-            if (g_wo && waveOutGetPosition(g_wo, &mt, sizeof mt) == MMSYSERR_NOERROR && mt.wType == TIME_SAMPLES) {
-                uint32_t played = mt.u.sample, mixed = g_mixed_frames;
-                if (mixed - played < 44100) lag = mixed - played;
-            }
-            uint32_t lagbytes = lag / 2 * (v->bits8 ? 1 : 2), p = c->Eax > lagbytes ? c->Eax - lagbytes : 0;
+        static int posall = -1; if (posall < 0) posall = getenv("STTNG_HOST_POSALL") != NULL;
+        if (v && v->active && (v->bits8 || posall)) {   /* movies only: they pace frames by it */
+            /* The mixer runs ahead of the speaker by the queued buffers and moves in 23 ms steps, and waveOut's play position moves
+             * in coarse, uneven steps: report the voice's position at the moment that is being heard now, from a clock that runs
+             * smoothly on the performance counter and is pulled gently towards the device. Never go backwards. */
+            double heard = snd_heard_frames(); uint32_t mixed = g_mixed_frames;
+            double behind = (double)mixed - heard; if (behind < 0) behind = 0; if (behind > 44100) behind = 44100;
+            double bpf = (v->bits8 ? 1 : 2) / 2.0;                         /* source bytes per 44.1 kHz output frame */
+            double pd = (double)c->Eax - behind * bpf; uint32_t p = pd > 0 ? (uint32_t)pd : 0;
+            { static DWORD tl; static int pl = -1; if (pl < 0) pl = getenv("STTNG_HOST_POSLOG") != NULL;
+              if (pl && GetTickCount() - tl > 250) { tl = GetTickCount(); LOG("  pos: raw %lu behind %.0f frames -> %u (last %u)\n", c->Eax, behind, p, v->lastpos); } }
             if (p < v->lastpos) p = v->lastpos;
             v->lastpos = p; c->Eax = p;
         }

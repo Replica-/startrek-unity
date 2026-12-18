@@ -28,3 +28,4 @@ dosbox/mapper.map
 host.log
 
 host/sttng-host.ini
+host/sttng-host-test.exe

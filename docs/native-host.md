@@ -316,16 +316,29 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 
 ### Playback fixes and the options menu
 
-- Movie timing: GetPosition now reports what the sound device has actually played (`waveOutGetPosition`, never going back),
-  not what the mixer has produced. The mixer works in 23 ms blocks about 90 ms ahead, so frames used to come in uneven steps
-  (40-110 ms apart) and ahead of the sound. Measured headlessly (`STTNG_HOST_PRESENTSTATS=1` logs every changed picture): a
-  steady 60-70 ms, i.e. the movies' 15 fps. Most of the "exceptions" during a movie are the game polling this position while
-  it waits for the next frame (`STTNG_HOST_XSTATS=1` lists the busiest exception sites each second).
+- Movie timing (second attempt; the first passed headless tests without an audio device but not on real hardware):
+  - The audio device now gets small buffers (4 x 288 frames, refilled from a waveOut event), so the mixer is only ~25 ms
+    ahead of the speaker. With 4 x 1024 it ran ~90 ms ahead, and the movie player, which reads its sound from the file in
+    step with the clock it gets from GetPosition, could not keep its 2 KB stream filled: the sound had gaps and the movie
+    clock ran at ~83% speed.
+  - Movie voices also ask the game for their next 2 KB piece ~25 ms before the current one ends (the game only queues the
+    next piece from the callback, so asking at the end left a 5 ms gap every 98 ms: a 10 Hz crackle).
+  - GetPosition for movie voices reports the position being heard now, from a clock on the performance counter that is
+    pulled gently towards waveOut's play position (which moves in coarse, uneven steps); music and effects keep the raw
+    mixer position.
+  - Measured with the real device open (muted via the ini, `STTNG_HOST_WAV` still records the mix): frames 65.7 ms apart on
+    average, 294 of 315 between 60 and 75 ms; no periodic gaps in the movie sound. `STTNG_HOST_PRESENTSTATS=1` logs every
+    changed picture; `STTNG_HOST_XSTATS=1` lists the busiest exception sites each second (during a movie: the game polling
+    GetPosition while it waits for the next frame); `STTNG_HOST_POSLOG=1` logs the movie clock.
 - Movie sound: 8-bit samples get [1 2 1]/4 smoothing in place of the Sound Blaster's output filter; the movies' alternating
   0x7f/0x81 "silence" otherwise plays as an 11 kHz whine.
-- Display: the presenter takes its snapshot only when no bank switch happened during the copy, and waits (up to 12 ms) for
-  2 ms without a bank switch, so it shows finished pictures instead of a mix of banks (the mouse pointer and movie frames
-  switch banks constantly).
+- Display: a bank switch and the presenter's snapshot now exclude each other (an SRW lock; re-selecting the mapped bank is a
+  no-op). The game's pointer code re-selects banks constantly, so the earlier retry-until-no-switch snapshot gave up and
+  showed a copy taken across a switch: one bank's picture in another bank's place (a strip of the screen repeated lower
+  down, pointer included). Measured with the pointer circling on the bridge (`ms:w:<duration>` script event, frames saved
+  every 15 with `STTNG_HOST_SHOTEVERY=15`): 11-38 bad frames in ~300 before, 0 after. The presenter also waits (up to
+  12 ms) for 2 ms without a bank switch, so it shows finished pictures.
+- Tests can build a second copy (`$env:HOST_OUT="sttng-host-test.exe"` for `host/build.ps1`) while the game is running.
 - `STTNG_HOST_MUTE=1` opens no audio device (tests); the voices still advance in real time and `STTNG_HOST_WAV` still records.
 - **F10** opens the host's options menu (the game's Esc stays the game's): Video (fullscreen, also Alt+Enter; keep 4:3 /
   whole-number scaling / stretch; smooth scaling; 1x/2x/3x window), Audio (volume, mute, also Ctrl+M), Game (intro movies at
