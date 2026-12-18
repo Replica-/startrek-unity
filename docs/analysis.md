@@ -46,3 +46,38 @@ Ghidra via REA only loaded the 64 KB DOS stub of the `.OVL` files, so these are 
   debugger build, `runtime\dosbox-staging\dosbox_with_debugger.exe`, or a small logging patch).
 - Find the caller of the PIT routine to learn the tick rate. Check whether it changes between screens.
 - Decode the LX object table so the code can be loaded in a real disassembler.
+
+## Runtime trace (DOSBox-X 0.82.18, `dosbox\experiments\trace-x.conf`, log categories pit/int10/vga/bios)
+
+One start of `STTNG` from `\STTNG` with the dynamic core and `cycles=max`:
+
+| Event | Value |
+|---|---|
+| Game start | Mode 3 (text), then VESA **mode 101h** (640x480, 256 colours, linear 8-bit) at **70.007 Hz** |
+| PIT channel 0 | Set once, right after the mode switch: **72.826 Hz, mode 3** (divisor 16384). No further changes in this run |
+| Later | VESA **mode 111h** (640x480, 16-bit) at 70.007 Hz, entered ~5.4 s of emulated time after 101h |
+| Display refresh | 70.007 Hz in both graphics modes (VGA timing from the BIOS mode table) |
+| Warnings | `S3 warning: Window size != 64KB and address conflict with system RAM` on both mode sets (banked window use) |
+
+What this tells us:
+
+1. **The game tick is about 72.8 Hz**, close to but not equal to the 70 Hz display. So it is **not** locked to vertical
+   retrace; it runs off the timer. Game state advances at 72.8 ticks/s and the picture is presented at 70 Hz, so about
+   one tick in 26 is drawn twice or skipped.
+2. That tick rate is a single constant (divisor 16384 = a "slow" tick). Frame pacing is therefore easy to find
+   (one `out 40h` pair in the PIT routine at `0x9d97b`/`0x12ea80`) and **easy to scale**. But scaling it
+   speeds up all game logic, which is not wanted.
+3. The unlock that doesn't change game speed has to be on the output side: present the 72.8 Hz stream at the monitor's
+   refresh (variable-rate presentation, already on in `staging.conf`), then interpolate between frames if wanted.
+4. Banked VESA is confirmed as the draw path (window warning on every mode set).
+
+Not yet known: why the run ended after ~9.5 s of emulated time (the game quit by itself, no crash message; DOSBox-X was
+started without input). It may be the intro running to a menu that exited, or a DOSBox-X-specific problem. The same
+sequence on Staging stays running, so this isn't the game failing.
+
+## Debugger tooling already on this machine
+
+`D:\development\librealspace\scripts\dosbox_x\` has a DOSBox-X debugger driver (`start.py`, `bridge.py`) that can
+run commands such as BREAK/RUN/MEMDUMP. Its notes (`doc\decomp\DOSBOX_X_DEBUGGER_CRASH.md`) say frequent memory dumps
+crash DOSBox-X, so reads should be sparse. That is the route for breakpoints on `STTNG.OVL` (for example on the PIT
+routine, to find its caller, and on the 4F05h bank switches to count them per frame).

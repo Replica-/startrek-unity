@@ -19,3 +19,6 @@ stderr.txt
 capture/
 glide.*
 dosbox/mapper.map
+
+# analysis traces
+/traces/
