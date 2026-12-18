@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <mmsystem.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -282,7 +283,24 @@ static int dos21(CONTEXT *c)
 static uint32_t g_pool_top = POOL_BASE;
 #define FAKE_SEL_BASE 0x1000u            /* invented selector values; segment loads of these are emulated */
 static uint32_t g_fake_base[64];         /* base address for fake selector FAKE_SEL_BASE + 8*n */
-static int g_nfake;
+static int g_nfake;                      /* slots ever used (high-water mark) */
+static uint8_t g_fake_used[64];
+static int fake_alloc(unsigned cnt)      /* first run of cnt free fake selector slots, marked used; -1 if none */
+{
+    for (unsigned i = 0; i + cnt <= 64; i++) {
+        unsigned k = 0; while (k < cnt && !g_fake_used[i + k]) k++;
+        if (k == cnt) { for (k = 0; k < cnt; k++) { g_fake_used[i + k] = 1; g_fake_base[i + k] = 0; } if ((int)(i + cnt) > g_nfake) g_nfake = i + cnt; return (int)i; }
+    }
+    return -1;
+}
+static void fake_free(uint32_t sel) { if (sel >= FAKE_SEL_BASE && sel < FAKE_SEL_BASE + 8 * 64) g_fake_used[(sel - FAKE_SEL_BASE) / 8] = 0; }
+#define XL_SLOT 0x10000u                 /* each translation of the movie decoder gets a 64 KB slot in one reserved region */
+#ifndef XL_SLOTS
+#define XL_SLOTS 256                     /* (build with -DXL_SLOTS=12 to exercise slot reuse) */
+#endif
+static uint8_t *g_xl_region;
+#define IN_GAME_CODE(e) (((e) >= g_obj[0].base && (e) < g_obj[0].base + g_obj[0].vsize) || \
+    (g_xl_region && (e) >= (uint32_t)(uintptr_t)g_xl_region && (e) < (uint32_t)(uintptr_t)g_xl_region + XL_SLOT * XL_SLOTS))
 static uint32_t g_vseg[6];               /* virtual segment base for ES CS SS DS FS GS (0 = flat) */
 
 static uint32_t pool_alloc(uint32_t bytes)
@@ -345,6 +363,8 @@ static struct Voice {
     int vol; uint32_t cb;                                       /* volume 0..0x7fff; buffer-finished callback (0 = none: one-shot) */
     const int16_t *ndata[2]; uint32_t nlen[2]; int nn;          /* buffers queued behind the current one (ContinueSample) */
     int toggle, starved;
+    volatile uint32_t done;                                     /* bytes of earlier buffers played since StartSample (GetPosition) */
+    int bits8;                                                  /* 8-bit unsigned PCM (the movies) instead of 16-bit signed */
 } g_voice[SND_VOICES];
 static volatile uint32_t g_sq[64][2]; static volatile unsigned g_sq_head, g_sq_tail;      /* pending (slot, source) callbacks */
 static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
@@ -361,15 +381,17 @@ static void snd_mix(int16_t *out, int frames)
         int acc = 0;
         for (int v = 0; v < SND_VOICES; v++) {
             struct Voice *s = &g_voice[v]; if (!s->active) continue;
-            uint32_t n = s->len / 2; uint32_t ip = (uint32_t)(s->pos >> 16);
+            uint32_t n = s->bits8 ? s->len : s->len / 2; uint32_t ip = (uint32_t)(s->pos >> 16);
             if (s->starved || ip >= n) {                      /* the current buffer is finished */
-                if (!s->starved) { if (s->cb) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; }
+                if (!s->starved) { if (s->cb) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; s->done += s->len; }
                 if (s->nn > 0) { s->data = s->ndata[0]; s->len = s->nlen[0]; s->ndata[0] = s->ndata[1]; s->nlen[0] = s->nlen[1]; s->nn--;
-                                 s->pos = 0; s->starved = 0; n = s->len / 2; ip = 0; }
+                                 s->pos = 0; s->starved = 0; n = s->bits8 ? s->len : s->len / 2; ip = 0; }
                 else if (s->cb) continue;                    /* streaming voice waiting for its next buffer: silence */
                 else { s->active = 0; continue; }
             }
-            int32_t a = s->data[ip], b = ip + 1 < n ? s->data[ip + 1] : a; uint32_t fr = (uint32_t)(s->pos & 0xFFFF);
+            int32_t a, b; uint32_t fr = (uint32_t)(s->pos & 0xFFFF);
+            if (s->bits8) { const uint8_t *d8 = (const uint8_t *)s->data; a = ((int32_t)d8[ip] - 128) << 8; b = ip + 1 < n ? ((int32_t)d8[ip + 1] - 128) << 8 : a; }
+            else { a = s->data[ip]; b = ip + 1 < n ? s->data[ip + 1] : a; }
             int32_t smp = a + (int32_t)(((int64_t)(b - a) * fr) >> 16);
             acc += (int)((int64_t)smp * s->vol >> 15);
             uint64_t np = s->pos + (0x10000ull / 2);          /* 22050 -> 44100: half a source sample per output frame */
@@ -620,7 +642,7 @@ static int pending_any(void)
 /* Called with the exception context of the game thread: if an interrupt is due, set the context up to run its handler. */
 static void deliver_pending(CONTEXT *c)
 {
-    if (g_isr_active || c->Eip < g_obj[0].base || c->Eip >= g_obj[0].base + g_obj[0].vsize) return;
+    if (g_isr_active || !IN_GAME_CODE(c->Eip)) return;
     uint8_t *entry = NULL; uint32_t handler = 0;
     if (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) {
         g_key_port = g_kq[g_kq_head]; g_kq_head = (g_kq_head + 1) & 127; entry = g_isr_entry; handler = g_vec[9];
@@ -673,7 +695,7 @@ static DWORD WINAPI timer_thread(LPVOID unused)
                 else if (now.QuadPart - g_pend_since > f.QuadPart / 1000 && (!g_step_req || now.QuadPart - g_pend_since > f.QuadPart / 100)) {
                     SuspendThread(g_main_thread);
                     CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL;
-                    if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= g_obj[0].base && cx.Eip < g_obj[0].base + g_obj[0].vsize) {
+                    if (GetThreadContext(g_main_thread, &cx) && IN_GAME_CODE(cx.Eip)) {
                         cx.EFlags |= 0x100; SetThreadContext(g_main_thread, &cx); g_step_req = 1; g_pend_since = now.QuadPart;
                     }
                     ResumeThread(g_main_thread);
@@ -684,6 +706,14 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         }
         QueryPerformanceCounter(&now);
         if (now.QuadPart - next.QuadPart > f.QuadPart / 5) next = now;           /* fell far behind: resync */
+        {   static LONGLONG last; static int smp = -1; if (smp < 0) smp = getenv("STTNG_HOST_SAMPLE") != NULL;
+            if (smp && now.QuadPart - last > f.QuadPart / 2) {        /* debugging: where is the game thread? */
+                last = now.QuadPart; CONTEXT sx; sx.ContextFlags = CONTEXT_CONTROL;
+                SuspendThread(g_main_thread);                           /* no LOG while suspended: the game thread may hold the log lock */
+                BOOL got = GetThreadContext(g_main_thread, &sx);
+                ResumeThread(g_main_thread);
+                if (got) { uint32_t so; const char *sr = region_of(sx.Eip, &so); LOG("  sample: %s+%x isr=%ld\n", sr, so, (long)g_isr_active); }
+            } }
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
         if (g_pend_tick) g_ticks_skipped++;                                      /* the previous tick was never taken: coalesce, like a masked PIC */
@@ -760,6 +790,164 @@ static int modrm_ea(const uint8_t *m, CONTEXT *c, uint32_t *ea)
     *ea = a; return n;
 }
 
+/* ---- FVF movie decoder: run with segment bases folded in ----
+ * The decoder (hand-written asm, obj1 XL_START..XL_END) reaches its frame buffer and tables through ES:, FS: and GS: with
+ * selectors from DPMI 0000. Windows gives a 32-bit process no LDT, and emulating each access in the fault handler costs
+ * minutes per frame. Instead the range is translated, once per set of segment bases (ES, FS, GS), into a copy where every
+ * segment access has the base added to a 32-bit displacement, string instructions get EDI/ESI offset around them, branches
+ * are re-targeted and segment loads become UD2 traps. The fault handler switches execution between the original and the
+ * translations whenever a segment load changes the bases. Instruction metadata comes from tools/gen_fvf_xlat.py. */
+#include "fvf_xlat.h"
+struct XlTr { uint32_t es, fs, gs; uint8_t *code; uint32_t size, used; uint32_t map[XL_N + 1]; };
+static uint32_t g_xl_clock;
+static struct XlTr *g_xl[XL_SLOTS];
+static int g_nxl;
+static int g_noxlat_v = -1;                                           /* STTNG_HOST_NOXLAT=1: emulate each access instead (slow) */
+#define g_noxlat (g_noxlat_v < 0 ? (g_noxlat_v = getenv("STTNG_HOST_NOXLAT") != NULL) : g_noxlat_v)
+static int xl_index(uint32_t off)                                     /* index of the instruction starting at obj1 offset, or -1 */
+{
+    int lo = 0, hi = XL_N - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (xl_ins[m].off == off) return m; if (xl_ins[m].off < off) lo = m + 1; else hi = m - 1; }
+    return -1;
+}
+static uint32_t xl_segbase(int seg, uint32_t es, uint32_t fs, uint32_t gs) { return seg == 1 ? es : seg == 4 ? fs : seg == 5 ? gs : 0; }
+static int xl_prefixes(const uint8_t *p, int *nseg)                    /* number of prefix bytes; *nseg = ES/FS/GS overrides among them */
+{
+    int k = 0; *nseg = 0;
+    while (p[k] == 0x26 || p[k] == 0x2E || p[k] == 0x36 || p[k] == 0x3E || p[k] == 0x64 || p[k] == 0x65 || p[k] == 0x66 || p[k] == 0x67 ||
+           p[k] == 0xF2 || p[k] == 0xF3) { if (p[k] == 0x26 || p[k] == 0x64 || p[k] == 0x65) (*nseg)++; k++; }
+    return k;
+}
+/* emit instruction i of the range (original bytes at src) for the given bases into out (NULL = only measure); returns its size */
+static int xl_emit(int i, const uint8_t *src, uint8_t *out, uint32_t outaddr, const struct XlTr *t, uint32_t obase)
+{
+    uint8_t b[32]; int n = 0, len = xl_ins[i].len, kind = xl_ins[i].kind, nseg;
+    uint32_t base = xl_segbase(xl_ins[i].seg, t->es, t->fs, t->gs);
+    int npre = xl_prefixes(src, &nseg);
+#define TGT_ABS(o) ((o) >= XL_START && (o) < XL_END && xl_index(o) >= 0 ? (uint32_t)(uintptr_t)t->code + t->map[xl_index(o)] : obase + (o))
+    if (kind == K_SEGMEM && !(xl_ins[i].seg == 4 && !base)) {
+        int a = xl_ins[i].a, mod = src[a] >> 6, rm = src[a] & 7, sib = (rm == 4), dpos = xl_ins[i].b, dsz = xl_ins[i].c;
+        int32_t disp = dsz == 1 ? (int8_t)src[dpos] : dsz == 4 ? *(const int32_t *)(src + dpos) : 0;
+        int after = dsz ? dpos + dsz : a + 1 + sib;
+        for (int q = 0; q < a; q++) if (q >= npre || !(src[q] == 0x26 || src[q] == 0x64 || src[q] == 0x65)) b[n++] = src[q];
+        int nobase = (mod == 0 && rm == 5) || (mod == 0 && sib && (src[a + 1] & 7) == 5);
+        b[n++] = nobase ? src[a] : (uint8_t)((src[a] & 0x3F) | 0x80);              /* mod 10: [base + disp32] */
+        if (sib) b[n++] = src[a + 1];
+        *(uint32_t *)(b + n) = (uint32_t)disp + base; n += 4;
+        for (int q = after; q < len; q++) b[n++] = src[q];
+    } else if (kind == K_MOFFS) {
+        for (int q = 0; q < len; q++) if (q >= npre || !(src[q] == 0x26 || src[q] == 0x64 || src[q] == 0x65)) b[n++] = src[q];
+        *(uint32_t *)(b + xl_ins[i].a - nseg) += base;
+    } else if (kind == K_JCC || kind == K_JMP || kind == K_CALL) {
+        int sz = kind == K_JCC ? 6 : 5;
+        if (kind == K_JCC) { b[n++] = 0x0F; b[n++] = 0x80 + xl_ins[i].a; } else b[n++] = kind == K_JMP ? 0xE9 : 0xE8;
+        *(uint32_t *)(b + n) = out ? TGT_ABS(xl_ins[i].tgt) - (outaddr + sz) : 0; n += 4;
+    } else if (kind == K_LOOP) {                                        /* loop/jecxz rel8: "op +2; jmp +5; jmp rel32" */
+        b[n++] = xl_ins[i].a; b[n++] = 2; b[n++] = 0xEB; b[n++] = 5; b[n++] = 0xE9;
+        *(uint32_t *)(b + n) = out ? TGT_ABS(xl_ins[i].tgt) - (outaddr + 9) : 0; n += 4;
+    } else if (kind == K_SREG) {                                        /* segment load: trap so the handler can switch bases */
+        b[n++] = 0x0F; b[n++] = 0x0B; while (n < len) b[n++] = 0x90;
+    } else if (kind == K_STR) {
+        uint32_t db = xl_ins[i].a ? t->es : 0, sb = xl_ins[i].b ? xl_segbase(xl_ins[i].seg, t->es, t->fs, t->gs) : 0;
+        if (db) { b[n++] = 0x8D; b[n++] = 0xBF; *(uint32_t *)(b + n) = db; n += 4; }    /* lea edi, [edi + base] (keeps flags) */
+        if (sb) { b[n++] = 0x8D; b[n++] = 0xB6; *(uint32_t *)(b + n) = sb; n += 4; }
+        for (int q = 0; q < len; q++) if (q >= npre || !(src[q] == 0x26 || src[q] == 0x64 || src[q] == 0x65)) b[n++] = src[q];
+        if (db) { b[n++] = 0x8D; b[n++] = 0xBF; *(uint32_t *)(b + n) = (uint32_t)-(int32_t)db; n += 4; }
+        if (sb) { b[n++] = 0x8D; b[n++] = 0xB6; *(uint32_t *)(b + n) = (uint32_t)-(int32_t)sb; n += 4; }
+    } else {                                                            /* K_COPY, K_JTAB (table fixed up by the caller), FS with base 0 */
+        memcpy(b, src, len); n = len;
+    }
+#undef TGT_ABS
+    if (out) memcpy(out, b, n);
+    return n;
+}
+static struct XlTr *xl_get(uint32_t es, uint32_t fs, uint32_t gs)
+{
+    for (int i = 0; i < g_nxl; i++) if (g_xl[i] && g_xl[i]->es == es && g_xl[i]->fs == fs && g_xl[i]->gs == gs) { g_xl[i]->used = ++g_xl_clock; return g_xl[i]; }
+    int slot = g_nxl;
+    if (g_nxl >= XL_SLOTS) {
+        /* every movie allocates new buffers, so new base sets keep coming: reuse the least recently used slot (an old movie's;
+         * the recent ones may still have return addresses on the stack) */
+        slot = 0; for (int i = 1; i < g_nxl && g_xl[slot]; i++) if (!g_xl[i] || g_xl[i]->used < g_xl[slot]->used) slot = i;
+        if (g_xl[slot] && g_xl_clock - g_xl[slot]->used < 64) return NULL;
+        free(g_xl[slot]); g_xl[slot] = NULL;
+    }
+    uint32_t obase = (uint32_t)g_obj[0].base;
+    struct XlTr *t = calloc(1, sizeof *t); t->es = es; t->fs = fs; t->gs = gs;
+    uint32_t size = 0;
+    for (int i = 0; i < XL_N; i++) { t->map[i] = size; size += xl_emit(i, (const uint8_t *)(uintptr_t)(obase + xl_ins[i].off), NULL, 0, t, obase); }
+    t->map[XL_N] = size;
+    uint32_t tabs = (size + 15) & ~15u, tabsize = 0;
+    for (int i = 0; i < XL_N; i++) if (xl_ins[i].kind == K_JTAB) tabsize += 1024 * 4;
+    t->size = tabs + tabsize;
+    if (!g_xl_region) g_xl_region = VirtualAlloc(NULL, XL_SLOT * XL_SLOTS, MEM_RESERVE, PAGE_NOACCESS);
+    t->code = (g_xl_region && t->size <= XL_SLOT) ? VirtualAlloc(g_xl_region + XL_SLOT * slot, XL_SLOT, MEM_COMMIT, PAGE_EXECUTE_READWRITE) : NULL;
+    if (!t->code) { LOG("  movie decoder: no room for another translation\n"); free(t); return NULL; }
+    for (int i = 0; i < XL_N; i++)
+        xl_emit(i, (const uint8_t *)(uintptr_t)(obase + xl_ins[i].off), t->code + t->map[i], (uint32_t)(uintptr_t)t->code + t->map[i], t, obase);
+    for (int i = 0, tn = 0; i < XL_N; i++) {                           /* jump tables: copy with entries re-targeted */
+        if (xl_ins[i].kind != K_JTAB) continue;
+        uint32_t *dp = (uint32_t *)(t->code + t->map[i] + xl_ins[i].b);
+        const uint32_t *old = (const uint32_t *)(uintptr_t)*dp; uint32_t *nt = (uint32_t *)(t->code + tabs) + 1024 * tn++; int cnt = 0;
+        /* The table's size is not known (some are indexed by a byte offset, and neighbouring tables run together, with unused
+         * zero entries in between): entries into the range are re-targeted, zeros and other code pointers kept, and the copy
+         * stops at the first value that is neither. */
+        for (; cnt < 256; cnt++) {
+            uint32_t e = old[cnt], o = e - obase; int ix = (o >= XL_START && o < XL_END) ? xl_index(o) : -1;
+            if (ix >= 0) nt[cnt] = (uint32_t)(uintptr_t)t->code + t->map[ix];
+            else if (!e || (o < g_obj[0].vsize && !(o >= XL_START && o < XL_END))) nt[cnt] = e;
+            else break;
+        }
+        *dp = (uint32_t)(uintptr_t)nt;
+        LOG("  movie decoder: jump table at obj1+%x has %d entries\n", xl_ins[i].off, cnt);
+    }
+    FlushInstructionCache(GetCurrentProcess(), t->code, t->size);
+    if (getenv("STTNG_HOST_XLDUMP")) {                                /* debugging: code + map, for offline disassembly */
+        char fn[64]; snprintf(fn, sizeof fn, "xl%02d_%08x.bin", g_nxl, (uint32_t)(uintptr_t)t->code);
+        FILE *f = fopen(fn, "wb"); if (f) { fwrite(t->code, 1, t->size, f); fclose(f); }
+        snprintf(fn, sizeof fn, "xl%02d.map", g_nxl);
+        f = fopen(fn, "wb"); if (f) { fwrite(t->map, 4, XL_N + 1, f); fclose(f); }
+    }
+    LOG("  movie decoder translated for ES=%08x FS=%08x GS=%08x: %u bytes at %p\n", es, fs, gs, size, (void *)t->code);
+    t->used = ++g_xl_clock;
+    g_xl[slot] = t; if (slot == g_nxl) g_nxl++;
+    return t;
+}
+/* continue at original obj1 offset o (an instruction start in the range) under the current segment bases; 0 if not possible */
+static int xl_go(CONTEXT *c, uint32_t o)
+{
+    int ix = xl_index(o);
+    if (ix < 0) return 0;
+    struct XlTr *t = xl_get(g_vseg[0], g_vseg[4], g_vseg[5]);
+    if (!t) return 0;
+    c->Eip = (uint32_t)(uintptr_t)t->code + t->map[ix];
+    return 1;
+}
+static struct XlTr *xl_find(uint32_t eip, int *ix)                    /* translation containing eip, and the instruction index */
+{
+    for (int i = 0; i < g_nxl; i++) {
+        struct XlTr *t = g_xl[i]; if (!t) continue; uint32_t b = (uint32_t)(uintptr_t)t->code;
+        if (eip < b || eip >= b + t->map[XL_N]) continue;
+        uint32_t o = eip - b; int lo = 0, hi = XL_N - 1;
+        while (lo < hi) { int m = (lo + hi + 1) / 2; if (t->map[m] <= o) lo = m; else hi = m - 1; }
+        *ix = lo; return t;
+    }
+    return NULL;
+}
+static void xl_framedump(uint32_t site)                               /* STTNG_HOST_FRAMEDUMP=N: write the previous decoded frame (FS buffer) at each decoder entry */
+{
+    static int n, max = -1; if (max < 0) { const char *e = getenv("STTNG_HOST_FRAMEDUMP"); max = e ? atoi(e) : 0; }
+    if (site != 0xd57c6 || n >= max || !g_vseg[4]) return;
+    char fn[64]; snprintf(fn, sizeof fn, "fd%04d.bin", n++);
+    FILE *f = fopen(fn, "wb");                                        /* 64 KB of the previous frame (FS), then 64 KB of the GS table */
+    if (f) { fwrite((void *)(uintptr_t)g_vseg[4], 1, 0xFFC0, f); if (g_vseg[5]) fwrite((void *)(uintptr_t)g_vseg[5], 1, 0xFFC0, f); fclose(f); }
+}
+static void xl_set_sreg(int sreg, uint32_t v)
+{
+    if (sreg >= 6) return;
+    g_vseg[sreg] = (v >= FAKE_SEL_BASE && v < FAKE_SEL_BASE + 8 * 64) ? g_fake_base[(v - FAKE_SEL_BASE) / 8] : 0;
+}
+
 /* ---- Sound: host replacements for the HMI SOS library functions compiled into the game ----
  * The game's own code (sounds.cpp) decodes ADPCM and calls the SOS library, which would talk to a 16-bit .386 driver. Each library
  * entry point is overwritten with "INT 2Bh; RET" and answered here. Arguments are cdecl-style on the stack ([esp] = return). */
@@ -779,9 +967,15 @@ static int hmi_call(CONTEXT *c)
         uint32_t data = *(const uint32_t *)st, len = *(const uint32_t *)(st + 8), vol = *(const uint32_t *)(st + 0x14), cb = *(const uint32_t *)(st + 0x1c);
         int slot = -1; for (int i = 0; i < SND_VOICES; i++) if (!g_voice[i].active) { slot = i; break; }
         static int nl; if (nl++ < 40) LOG("  StartSample: data %08x len %u vol %x cb %08x flags %x -> slot %d\n", data, len, vol, cb, *(const uint32_t *)(st + 0x28), slot);
+        if (nl <= 40) { const uint8_t *dd = (const uint8_t *)(uintptr_t)data; char hx[100]; int hn = 0;
+            for (int q = 0; q < 24 && len > (uint32_t)q; q++) hn += snprintf(hx + hn, sizeof hx - hn, "%02x", dd[q]);
+            LOG("    data: %s  (+0x10 %08x +0x18 %08x +0x20 %08x +0x24 %08x +0x2c %08x)\n", hx, *(const uint32_t *)(st + 0x10), *(const uint32_t *)(st + 0x18),
+                *(const uint32_t *)(st + 0x20), *(const uint32_t *)(st + 0x24), *(const uint32_t *)(st + 0x2c)); }
         if (slot < 0 || len < 4) { c->Eax = slot < 0 ? 0xFFFFFFFFu : 0; return 1; }
         struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
-        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->active = 1;
+        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0;
+        v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4200);        /* flags: music 0x300 and effects 0x4110 are 16-bit, movies (0x100) 8-bit */
+        v->active = 1;
         c->Eax = slot; return 1;
     }
     if (!strcmp(nm, "ContinueSample")) {              /* a[2] = slot, a[3] -> new sample struct: replace the buffer that is playing */
@@ -793,7 +987,12 @@ static int hmi_call(CONTEXT *c)
         c->Eax = 0; return 1; }
     if (!strcmp(nm, "StopSample"))  { if (a[2] < SND_VOICES) g_voice[a[2]].active = 0; c->Eax = 0; return 1; }
     if (!strcmp(nm, "SampleDone"))  { c->Eax = a[2] >= SND_VOICES ? 0xA : !g_voice[a[2]].active; return 1; }
-    if (!strcmp(nm, "GetPosition")) { c->Eax = a[2] < SND_VOICES && g_voice[a[2]].active ? (uint32_t)((g_voice[a[2]].pos >> 16) * 2) : 0; return 1; }
+    if (!strcmp(nm, "GetPosition")) { /* bytes played since StartSample: the movie player derives its frame clock from it */
+        struct Voice *v = a[2] < SND_VOICES ? &g_voice[a[2]] : NULL;
+        c->Eax = v && v->active ? v->done + (v->starved ? 0 : (uint32_t)((v->pos >> 16) * (v->bits8 ? 1 : 2))) : 0;
+        { static int fk = -1; static uint32_t fpos; if (fk < 0) { const char *e = getenv("STTNG_HOST_FAKEPOS"); fk = e ? atoi(e) : 0; }
+          if (fk) c->Eax = fpos += fk; }                               /* debugging: a clock that advances per call, not in real time */
+        return 1; }
     if (!strcmp(nm, "SetVolume"))   { if (a[2] < SND_VOICES) g_voice[a[2]].vol = a[3] > 0x7fff ? 0x7fff : (int)a[3]; c->Eax = 0; return 1; }
     if (!strcmp(nm, "InitDriver")) {      /* the game keeps a far "service" entry from the driver and calls it every frame: give it a RETF */
         static uint8_t *stub; if (!stub) { stub = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE); stub[0] = 0xCB; }
@@ -858,22 +1057,23 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x0008: case 0x0009: CF_CLEAR(c); return 1;                 /* limit/rights: flat model, ignore */
         case 0x0100: {                                                   /* allocate DOS memory: BX paragraphs */
             uint32_t a = pool_alloc((c->Ebx & 0xFFFF) * 16);
-            if (!a || g_nfake >= 64) { CF_SET(c); SET_AX(c, 8); c->Ebx = (POOL_END - g_pool_top) / 16; return 1; }
-            g_fake_base[g_nfake] = a;
-            SET_AX(c, a >> 4); c->Edx = FAKE_SEL_BASE + 8 * g_nfake++; CF_CLEAR(c);
+            int fs = a ? fake_alloc(1) : -1;
+            if (fs < 0) { CF_SET(c); SET_AX(c, 8); c->Ebx = (POOL_END - g_pool_top) / 16; return 1; }
+            g_fake_base[fs] = a;
+            SET_AX(c, a >> 4); c->Edx = FAKE_SEL_BASE + 8 * fs; CF_CLEAR(c);
             LOG("  DOS memory block %lu paragraphs at 0x%x (segment %04x, fake selector %04lx)\n", c->Ebx & 0xFFFF, a, a >> 4, c->Edx);
             return 1;
         }
-        case 0x0101: CF_CLEAR(c); return 1;                                    /* free DOS memory (pool is never reused) */
+        case 0x0101: fake_free(c->Edx & 0xFFFF); CF_CLEAR(c); return 1;        /* free DOS memory (the pool itself is never reused) */
         case 0x0300: return dpmi_rm_int(c);                                    /* simulate real-mode interrupt */
         case 0x0000: {                                                   /* allocate CX descriptors -> fake selectors (base 0 until set) */
             unsigned cnt = c->Ecx & 0xFFFF;
-            if (!cnt || g_nfake + cnt > 64) { CF_SET(c); SET_AX(c, 0x8011); return 1; }
-            SET_AX(c, FAKE_SEL_BASE + 8 * g_nfake);
-            for (unsigned i = 0; i < cnt; i++) g_fake_base[g_nfake++] = 0;
+            int fs = cnt ? fake_alloc(cnt) : -1;
+            if (fs < 0) { LOG("  DPMI 0000: out of fake selectors (%u wanted)\n", cnt); CF_SET(c); SET_AX(c, 0x8011); return 1; }
+            SET_AX(c, FAKE_SEL_BASE + 8 * fs);
             CF_CLEAR(c); return 1;
         }
-        case 0x0001: CF_CLEAR(c); return 1;                                    /* free descriptor */
+        case 0x0001: fake_free(c->Ebx & 0xFFFF); CF_CLEAR(c); return 1;        /* free descriptor */
         case 0x0200: c->Ecx = 0xF000; c->Edx = 0xFEA5; CF_CLEAR(c); return 1;  /* get real-mode vector: fake BIOS entry */
         case 0x0201: CF_CLEAR(c); return 1;                                    /* set real-mode vector: ignored */
         case 0x000A: { uint16_t ds; __asm__ volatile ("movw %%ds, %0" : "=r"(ds)); SET_AX(c, ds); CF_CLEAR(c); return 1; }   /* alias of code selector -> flat data selector */
@@ -946,10 +1146,37 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
          * instruction executes again and raises its exception afresh. */
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (code == EXCEPTION_ILLEGAL_INSTRUCTION && g_nxl) {               /* UD2 for a segment load inside a translated movie decoder */
+        int xi; struct XlTr *t = xl_find(c->Eip, &xi);
+        if (t && c->Eip == (uint32_t)(uintptr_t)t->code + t->map[xi]) {
+            const uint8_t *o = (const uint8_t *)(uintptr_t)(g_obj[0].base + xl_ins[xi].off); int nseg, p = xl_prefixes(o, &nseg);
+            if (o[p] == 0x8E) {                                          /* mov sreg, r/m16 */
+                uint32_t ea; int l = modrm_ea(o + p + 1, c, &ea);
+                xl_set_sreg((o[p + 1] >> 3) & 7, l < 0 ? (*reg32(c, o[p + 1] & 7) & 0xFFFF) : *(const uint16_t *)(uintptr_t)ea);
+                xl_framedump(xl_ins[xi].off);
+            } else {                                                     /* pop es / ss / ds / fs / gs */
+                int sr = o[p] == 0x07 ? 0 : o[p] == 0x17 ? 2 : o[p] == 0x1F ? 3 : o[p + 1] == 0xA1 ? 4 : 5;
+                xl_set_sreg(sr, *(const uint32_t *)(uintptr_t)c->Esp & 0xFFFF); c->Esp += 4;
+            }
+            if (xi + 1 < XL_N && xl_go(c, xl_ins[xi + 1].off)) return EXCEPTION_CONTINUE_EXECUTION;
+            c->Eip = (uint32_t)g_obj[0].base + xl_ins[xi].off + xl_ins[xi].len;   /* fall back to the original code */
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     const uint8_t *ip = (const uint8_t *)(uintptr_t)c->Eip;
     int k = 0;
     while (ip[k] == 0x66 || ip[k] == 0x67) k++;
     uint32_t off; const char *reg = region_of(c->Eip, &off);
+    if (c->Eip - (uint32_t)g_obj[0].base >= XL_START && c->Eip - (uint32_t)g_obj[0].base < XL_END &&
+        (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_PRIV_INSTRUCTION) && !g_noxlat) {
+        /* a segment access (or ES string op) in the original decoder with an invented segment loaded: run the translation */
+        int xi = xl_index(off = c->Eip - (uint32_t)g_obj[0].base);
+        if (xi >= 0) {
+            int kd = xl_ins[xi].kind; uint32_t b = xl_segbase(xl_ins[xi].seg, g_vseg[0], g_vseg[4], g_vseg[5]);
+            if (((kd == K_SEGMEM || kd == K_MOFFS) && b) || (kd == K_STR && ((xl_ins[xi].a && g_vseg[0]) || (xl_ins[xi].b && b))))
+                if (xl_go(c, off)) return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (ip[k] == 0xCD) {
         uint8_t n = ip[k + 1];
         static uint32_t last_ip, same;
@@ -976,7 +1203,11 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
             int ilen = j + 1 + (len < 0 ? 1 : len);
             if (v >= FAKE_SEL_BASE && v < FAKE_SEL_BASE + 8 * 64 && sreg < 6) {
                 g_vseg[sreg] = g_fake_base[(v - FAKE_SEL_BASE) / 8];
-                c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION;
+                xl_framedump(c->Eip - (uint32_t)g_obj[0].base);
+                c->Eip += ilen;
+                {   uint32_t no = c->Eip - (uint32_t)g_obj[0].base; static int noxl = -1; if (noxl < 0) noxl = getenv("STTNG_HOST_NOXLAT") != NULL;
+                    if (!noxl && no >= XL_START && no < XL_END) xl_go(c, no); }   /* inside the movie decoder: continue in its translation */
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             if (sreg < 6 && v) { LOG("mov sreg%d, %04x: selector not supported\n", sreg, v); }
         }
@@ -1029,6 +1260,11 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
                 else if (!two && o == 0xC7 && rg == 0) { if (w16) { *(uint16_t *)p = *(uint16_t *)(m + n); ilen += 2; } else { *(uint32_t *)p = *(uint32_t *)(m + n); ilen += 4; } done = 1; }
                 else if (!two && o == 0xC6 && rg == 0) { *p = m[n]; ilen += 1; done = 1; }
             }
+            if (done && (fsgs_pre || es) && getenv("STTNG_HOST_SEGSITES")) {   /* list each code site that needed segment emulation once */
+                static uint32_t seen[512]; static int ns; uint32_t o = c->Eip - (uint32_t)g_obj[0].base; int f = 0;
+                for (int q = 0; q < ns; q++) if (seen[q] == o) { f = 1; break; }
+                if (!f && ns < 512) { seen[ns++] = o; LOG("  segsite obj1+%x\n", o); }
+            }
             if (done && fsgs_pre) { static unsigned long nfs; if ((++nfs & 0xFFFFF) == 0) LOG("  fs/gs emulated accesses: %lu\n", nfs); }
             if (done) { c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION; }
         }
@@ -1076,6 +1312,9 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
         if (!g_vif) { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_cli_qpc = q.QuadPart; }
         c->Eip += k + 1; return EXCEPTION_CONTINUE_EXECUTION;
     }
+    { int xi; struct XlTr *t = xl_find(c->Eip, &xi);
+      if (t) LOG("in movie decoder translation (ES=%08x FS=%08x GS=%08x) +%x: original obj1+%x (+%x into it)\n", t->es, t->fs, t->gs,
+                 c->Eip - (uint32_t)(uintptr_t)t->code, xl_ins[xi].off, c->Eip - (uint32_t)(uintptr_t)t->code - t->map[xi]); }
     LOG("host image base %08lx\n", (unsigned long)(uintptr_t)GetModuleHandleA(NULL));
     LOG("fault code=%08lX (info %lu %08lx, exc addr %08lx, DS=%04lx ES=%04lx SS=%04lx) at %s+0x%x (0x%08lx) bytes:", code,
         (unsigned long)ep->ExceptionRecord->ExceptionInformation[0], (unsigned long)ep->ExceptionRecord->ExceptionInformation[1],
@@ -1232,6 +1471,70 @@ int main(int argc, char **argv)
     if (g_sound) CreateThread(NULL, 0, snd_thread, NULL, 0, NULL);
     if (g_sound) for (unsigned i = 0; i < sizeof g_hmi / sizeof *g_hmi; i++) {   /* HMI library entry points -> INT 2Bh; RET */
         uint8_t *p = (uint8_t *)(uintptr_t)(g_obj[0].base + g_hmi[i].off); p[0] = 0xCD; p[1] = 0x2B; p[2] = 0xC3; }
+    if (!getenv("STTNG_HOST_NOMOVIES")) {
+        /* The movies (*.FVF) sit in the CD's root, but the game only finds files registered in its resource table, and nothing
+         * registers them, so every movie fails to open. obj1+0x10f11(name) registers one file under the CD path (the game
+         * uses it for legaleze.spr). The start-up code calls the intro (obj1+0x3c2e: teaser, title) at obj1+0x3c13, after
+         * the resource manager is set up: send that call through a stub that first registers every .FVF found on the CD. */
+        /* The table of loose files grows by cap*120/100 (obj1+0x607c), which never grows a capacity below 5: registering more
+         * than one extra file overflows it and wrecks the heap. Make the divisor 50 (grow by 2.4x). */
+        if (!g_noxlat) {
+            /* Safety net for the movie decoder: FS is the thread's TEB here, so an FS: access with a small offset that runs in the
+             * original code (reached through a pointer the translator did not re-target) would silently read the TEB. Turn the
+             * range's FS: prefixes into GS: (flat, base 0): such an access then faults and is moved to the translation, which
+             * knows from xl_ins that the segment is FS. */
+            int nfs = 0;
+            for (int i = 0; i < XL_N; i++) {
+                if (xl_ins[i].seg != 4) continue;
+                uint8_t *p = (uint8_t *)(uintptr_t)(g_obj[0].base + xl_ins[i].off);
+                for (int q = 0; q < xl_ins[i].len && q < 4; q++) if (p[q] == 0x64) { p[q] = 0x65; nfs++; break; }
+            }
+            LOG("movies: %d FS: prefixes in the decoder turned into GS:\n", nfs);
+        }
+        static const uint32_t growdiv[] = { 0x608a, 0x6146 };             /* the size is computed twice: allocation and new capacity */
+        for (int q = 0; q < 2; q++) {
+            uint8_t *gp = (uint8_t *)(uintptr_t)(g_obj[0].base + growdiv[q]);
+            if (gp[0] == 0xB9 && gp[1] == 0x64 && !gp[2] && !gp[3] && !gp[4]) gp[1] = 50; else LOG("warning: unexpected bytes at obj1+0x%x\n", growdiv[q]);
+        }
+        uint8_t *cs = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x3c13);
+        uint32_t fn = g_obj[0].base + 0x10f11, intro = g_obj[0].base + 0x3c2e;
+        if (cs[0] == 0xE8 && (uint32_t)(uintptr_t)cs + 5 + *(int32_t *)(cs + 1) == intro) {
+            char pat[MAX_PATH], cwd[MAX_PATH]; WIN32_FIND_DATAA fd;
+            GetCurrentDirectoryA(sizeof cwd, cwd);                       /* game\STTNG; the CD is ..\..\cd\data (g_root is not set yet) */
+            snprintf(pat, sizeof pat, "%s\\..\\..\\cd\\data\\*.fvf", cwd);
+            uint8_t *stub = VirtualAlloc(NULL, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            char *names = (char *)stub + 0x2000; int n = 0, nn = 0, cnt = 0;
+#define CALLFN() do { stub[n] = 0xE8; *(int32_t *)(stub + n + 1) = (int32_t)(fn - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5; \
+                      stub[n++] = 0x83; stub[n++] = 0xC4; stub[n++] = 0x04; } while (0)
+            HANDLE fh = FindFirstFileA(pat, &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                do {
+                    size_t l = strlen(fd.cFileName);
+                    if (l > 12 || nn + l + 1 > 0x2000 || n > 0x1F00) continue;
+                    char *nm = names + nn; for (size_t q = 0; q <= l; q++) nm[q] = (char)tolower((unsigned char)fd.cFileName[q]); nn += (int)l + 1;
+                    stub[n++] = 0x68; *(uint32_t *)(stub + n) = (uint32_t)(uintptr_t)nm; n += 4;   /* push name */
+                    CALLFN(); cnt++;
+                } while (FindNextFileA(fh, &fd));
+                FindClose(fh);
+            }
+            const char *mt = getenv("STTNG_HOST_MOVIETEST");             /* testing: "warpout1.fvf,basarriv.fvf" plays these first */
+            if (mt) {
+                uint32_t play = g_obj[0].base + 0xa1c6;
+                while (*mt && nn < 0x1F00 && n < 0x1F00) {
+                    char *nm = names + nn; int l = 0;
+                    while (*mt && *mt != ',' && l < 12) nm[l++] = (char)tolower((unsigned char)*mt++);
+                    nm[l] = 0; nn += l + 1; if (*mt == ',') mt++;
+                    stub[n++] = 0x68; *(uint32_t *)(stub + n) = (uint32_t)(uintptr_t)nm; n += 4;
+                    stub[n] = 0xE8; *(int32_t *)(stub + n + 1) = (int32_t)(play - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5;
+                    stub[n++] = 0x83; stub[n++] = 0xC4; stub[n++] = 0x04;
+                }
+            }
+            stub[n] = 0xE9; *(int32_t *)(stub + n + 1) = (int32_t)(intro - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5;   /* jmp intro */
+#undef CALLFN
+            *(int32_t *)(cs + 1) = (int32_t)((uint32_t)(uintptr_t)stub - ((uint32_t)(uintptr_t)cs + 5));
+            LOG("movies: %d .FVF files will be registered with the game's resource table\n", cnt);
+        } else LOG("warning: expected call obj1+0x3c2e at obj1+0x3c13; movies stay unavailable\n");
+    }
     g_code_snap = malloc(g_obj[0].vsize);
     if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);
     if (getenv("STTNG_HOST_DUMP")) {            /* write the relocated objects for offline analysis, then stop */

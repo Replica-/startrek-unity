@@ -243,9 +243,9 @@ buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample
 - InitDriver also returns a far "service" entry the game calls every frame; it points at a RETF.
 - Checked headlessly with `STTNG_HOST_WAV=<file>` (the mix is written as a WAV): the intro music and effects are smooth,
   low-frequency-dominated signals (not noise), 60 s with no fault. `STTNG_HOST_NOSOUND=1` falls back to `Audio=None`.
-- Not verified by ear. Untested: save/load, movies (`PLAYER.OVL`), MIDI music (if any), per-sample pan.
+- Not verified by ear. Untested: save/load, MIDI music (if any), per-sample pan. (Movies: see milestone 9.)
 
-## Milestone 9 (in progress): movies
+## Milestone 9: movies (working)
 
 - Added DOS create-file (INT 21h AH=3Ch/5Bh); the game creates `savegame.0` on start.
 - Test hooks: `STTNG_HOST_NOSAVE=1` (hide saved games), script event `ms:c:<obj1 func offset hex>:<obj2 arg offset hex>` calls a
@@ -271,18 +271,45 @@ buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample
 - Next: find what registers loose files in that table (the `%s*.*` / `%s%s` scan strings near the `teaser.fvf`/`title.fvf`/
   `shiptour.fvf` strings, and the "To play the cinematic sequence..." message), then make the host or the INI satisfy it.
 
-### Movies: loose-file registration found, decoder needs segment registers (stopped here)
+### Movies: how they play now
 
-- Root cause of the miss: the resource table only has files registered by obj1+0x10f11(name) (single file under the CD path, as
-  done for `legaleze.spr`) or by the directory scan obj1+0x10e1b. Nothing registers the CD-root `.FVF` files, so the game's own
-  intro (obj1+0x3c2e plays teaser, title) fails fast. Calling `c:10f11:8a3` (registers "teaser.fvf") before `c:a1c6:8a3` makes
-  the file open and the player continue.
-- The player then needs DPMI 0000/0003/0006/0007 (fake LDT descriptors, selector increment, get/set base): implemented with the
-  same fake-selector table as DOS blocks (64 entries). `mov fs/gs, sel` loads are emulated and FS:/GS: accesses are emulated in
-  the fault handler.
-- Blocker: the FVF decoder (obj1+0xd5740, ~2000 instructions, almost all `mov`) addresses its frame buffer and two tables through
-  ES:, FS: and GS: on every pixel. Windows has no LDT here (`NtSetInformationProcess(ProcessLdtInformation)` returns
-  STATUS_NOT_IMPLEMENTED), so each access is a fault: under 30k accesses/s, a frame takes minutes. Movies are therefore NOT
-  registered by default; they fail fast and the game carries on without them.
-- Way forward: translate or interpret obj1+0xd5740 and its siblings (jump table at obj2+0x968b0) with the segment bases folded
-  in, e.g. a small x86 interpreter for the ~25 mnemonics used, or a one-off binary translator that rewrites the jump table.
+All 27 cinematics (`cd/data/*.FVF`) play: the start-up teaser and title, and the in-game ones (warp-outs, arrivals, ...), with
+their sound. Esc skips a movie, as in the original. Verified headlessly (screenshots and a WAV of the mix) for teaser, title,
+warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not watched in real time or listened to.
+
+- **Registration.** The game only finds files registered in its resource table (obj2+0x9aafc), and nothing registers the
+  CD-root `.FVF` files. The host sends the start-up call of the intro (obj1+0x3c13 -> 0x3c2e) through a stub that first calls
+  obj1+0x10f11(name) for every `.FVF` on the CD (after the resource manager has been set up; an earlier hook was undone by its
+  re-initialisation). The table's grow-by-20% code (obj1+0x607c) cannot grow a capacity below 5, so registering more than one
+  file wrecked the heap: both copies of the divisor (obj1+0x608a, 0x6146) are patched from 100 to 50.
+- **DPMI.** 0000/0001 (allocate/free descriptors), 0003 (selector increment), 0006/0007 (get/set base): fake selectors from a
+  64-entry table shared with DOS memory blocks, freed again by 0001/0101 so every new movie can allocate.
+- **Decoder translation.** The FVF decoder (hand-written asm, obj1+0xd3800..end of obj1) reaches its frame buffers and colour
+  tables through ES:, FS: and GS: on every pixel. Windows has no LDT for a 32-bit process (`NtSetInformationProcess(
+  ProcessLdtInformation)` returns STATUS_NOT_IMPLEMENTED) and emulating each access in the fault handler costs minutes per frame,
+  so the range is translated:
+  - `tools/gen_fvf_xlat.py` (Capstone) writes `host/fvf_xlat.h`: one record per instruction (5120) saying how to rewrite it:
+    segment access (1615), string instruction, relative branch, jump/call table (5), segment load (18) or plain copy.
+  - At run time `xl_get(es, fs, gs)` builds a copy for one set of segment bases: the base is folded into a 32-bit displacement
+    (`mov al, gs:[ebx]` -> `mov al, [ebx + base]`), string instructions get `lea edi/esi, [reg +/- base]` around them (keeps the
+    flags), branches become rel32 (LOOP as `loop +2; jmp +5; jmp rel32`), jump tables are copied with their entries re-targeted
+    (table size is unknown and tables run together, so the copy goes on through zeros and other code pointers), and segment
+    loads become UD2. Each copy gets a 64 KB slot in one reserved region; slots are reused least-recently-used.
+  - The fault handler switches between the original and the copies: after an emulated `mov sreg` inside the range, on a UD2 in
+    a copy (emulate the load or pop from the original bytes, then continue in the copy for the new bases), and when an original
+    instruction faults on a segment access. Ticks and sound callbacks are delivered inside the copies too (`IN_GAME_CODE`).
+  - Safety net: FS is the thread's TEB on Windows, so an FS: access left in the original code would silently read the TEB; the
+    range's FS: prefixes are rewritten to GS: (flat, so such an access faults and is moved to a copy).
+  - Bugs found on the way, by comparing the colour table against a recomputation and the decoder's output against the slow
+    emulation (`STTNG_HOST_FRAMEDUMP`, `STTNG_HOST_FAKEPOS`): Capstone does not put LOOP in the jump group (the table builder's
+    loop was copied with its old rel8: colour noise), and `jmp [ebx + table]` tables were cut short at their first zero entry.
+- **Movie sound.** The audio is 8-bit unsigned PCM at 22050 Hz (start flags 0x100; music 0x300 and effects 0x4110 are 16-bit),
+  streamed through a 2 KB buffer that the game's callback refills with ContinueSample. The player takes its frame clock from
+  GetPosition, which now returns the bytes played since StartSample (across buffers) instead of the position in the current
+  buffer, which had frozen the picture.
+- Debugging aids: `STTNG_HOST_MOVIETEST=warpout1.fvf,basarriv.fvf` plays movies before the intro; `STTNG_HOST_NOMOVIES=1`
+  turns the registration off; `STTNG_HOST_NOXLAT=1` emulates each segment access instead (slow, and wrong for FS: offsets below
+  0x1000); `STTNG_HOST_XLDUMP=1` writes each translation; `STTNG_HOST_SAMPLE=1` logs where the game thread is twice a second;
+  `STTNG_HOST_SEGSITES=1` lists code sites that needed segment emulation.
+- The test hook (`ms:c:...`) runs the called function as an interrupt, so nothing else (timer, sound callbacks) is delivered
+  until it returns: a movie started from it freezes. Use `STTNG_HOST_MOVIETEST` for movies.
