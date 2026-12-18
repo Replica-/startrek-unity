@@ -380,7 +380,11 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro; } g_opt = { 0, 1, 1, 100, 0, 1 };   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 50 };
+/* Combat speed (percent): the game runs its tactical combat on its 72.8 Hz clock, and on the PCs of its day (or DOSBox) it
+ * could not keep up, so combat ran in slow motion; natively it runs at full speed, where ships swing round in a fraction of a
+ * second. While the tactical screen is up the host passes on only this share of the clock ticks. */
+static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
 static void opt_load(void)
 {
@@ -394,6 +398,8 @@ static void opt_load(void)
     g_opt.volume = GetPrivateProfileIntA("audio", "volume", g_opt.volume, g_ini);
     g_opt.mute = GetPrivateProfileIntA("audio", "mute", g_opt.mute, g_ini);
     g_opt.intro = GetPrivateProfileIntA("game", "intro_movies", g_opt.intro, g_ini);
+    g_opt.combat = GetPrivateProfileIntA("game", "combat_speed", g_opt.combat, g_ini);
+    if (g_opt.combat < 10 || g_opt.combat > 100) g_opt.combat = 50;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
 }
@@ -403,6 +409,7 @@ static void opt_save(void)
 #define OPT_W(sec, key, val) (snprintf(v, sizeof v, "%d", (val)), WritePrivateProfileStringA(sec, key, v, g_ini))
     OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
+    OPT_W("game", "combat_speed", g_opt.combat);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -544,6 +551,10 @@ static void disp_bank(unsigned nb)
     if (nb > 15) nb = 15;
     InterlockedIncrement(&g_bank_seq);
     AcquireSRWLockExclusive(&g_bank_lock);
+    { static int flog = -1; if (flog < 0) flog = getenv("STTNG_HOST_FRAMELOG") != NULL;
+      if (flog && nb == 0 && g_bank != 0) LOG("  frame tick %u\n", *(volatile uint32_t *)(uintptr_t)0x04149554u); }   /* game tick counter (obj2+0x69554) */
+    { static int thr = -1; static DWORD t0; if (thr < 0) { const char *e = getenv("STTNG_HOST_THROTTLE"); thr = e ? atoi(e) : 0; t0 = GetTickCount(); }
+      if (thr && nb == 0 && g_bank != 0 && GetTickCount() - t0 > 32000) Sleep(thr); }   /* testing: slow the game's drawing after 32 s */
     if (nb != g_bank) {                                  /* re-selecting the mapped bank (the pointer code does it all the time) is a no-op */
         memcpy(g_fb + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);
         memcpy((void *)(uintptr_t)VIDEO_BASE, g_fb + nb * 0x10000, 0x10000);
@@ -637,7 +648,7 @@ static void disp_window_scale(HWND h, int k)
 }
 /* ---- Options panel (OPTIONS on the game's Esc panel), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
  * with a blue LCARS border and blue rounded items, grey buttons with pale yellow labels below. 640x480 coordinates. ---- */
-enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_QUIT, OB_RESUME };
+enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_COMBAT, OB_QUIT, OB_RESUME };
 static struct { RECT r; int id; } g_ob[16]; static int g_nob;
 static int g_menu_hover;
 static uint32_t g_ovl[640 * 480];                      /* the panel, 0xFF00FF where the game shows through */
@@ -746,7 +757,8 @@ static void menu_render(void)
     menu_button(dc, fbtn, OB_VOL, BX0, BY, BXM - 6, BY + 40, v, g_opt.volume > 0 && !g_opt.mute, g_menu_hover == OB_VOL);
     menu_button(dc, fbtn, OB_MUTE, BXM + 6, BY, BX1, BY + 40, mu, !g_opt.mute, g_menu_hover == OB_MUTE);
     menu_button(dc, fbtn, OB_INTRO, BX0, BY + 50, BXM - 6, BY + 90, in, g_opt.intro, g_menu_hover == OB_INTRO);
-    menu_round(dc, BXM + 6, BY + 56, BX1, BY + 84, 14, RGB(16, 16, 16), RGB(100, 100, 100)); menu_dots(dc, BXM + 22, BY + 70, 13, 6);
+    char cs[40]; snprintf(cs, sizeof cs, "COMBAT SPEED %d%%", g_opt.combat);
+    menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.combat < 100, g_menu_hover == OB_COMBAT);
     menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + 140, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
     menu_button(dc, fbtn, OB_RESUME, BX1 - 160, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME);
     GdiFlush();
@@ -773,6 +785,27 @@ static const uint32_t g_pause_sig[64][3] = {   /* x, y, RGB of the game's pause 
 };
 /* The game's own pause panel (Esc) is recognised by 64 of its pixels; while it is up the host adds an OPTIONS button in its
  * empty bottom-left corner, beside RESUME, which opens the options panel. */
+static const uint16_t g_tac_sig[48][2] = {
+    {57,17}, {59,14}, {65,18}, {24,5}, {65,15}, {80,5}, {12,14}, {38,4},
+    {11,17}, {88,1}, {76,12}, {57,5}, {79,0}, {67,2}, {7,1}, {24,7},
+    {76,0}, {59,10}, {56,18}, {25,16}, {29,9}, {63,0}, {84,2}, {58,8},
+    {304,17}, {138,8}, {257,7}, {358,9}, {111,2}, {301,3}, {244,12}, {130,0},
+    {446,0}, {205,6}, {122,15}, {288,12}, {310,2}, {441,8}, {268,2}, {255,10},
+    {103,13}, {156,4}, {222,3}, {101,1}, {334,15}, {186,17}, {192,14}, {356,6}
+};
+static const uint32_t g_tac_rgb[48] = {
+    0x000000, 0x000000, 0x000000, 0x1c75ba, 0x1c75ba, 0x0c2c44, 0x1c75ba, 0x000000,
+    0x1c75ba, 0x000000, 0x1c75ba, 0x000000, 0x0c0c0c, 0x000000, 0x1c75ba, 0x1c75ba,
+    0x0c0c0c, 0x000000, 0x000000, 0x1c75ba, 0x000000, 0x000000, 0x000000, 0x000000,
+    0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba,
+    0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba,
+    0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba, 0x1c75ba
+};
+static int tactical_visible(const uint32_t *px)        /* the tactical screen's top bar and its TACTICAL label */
+{
+    int ok = 0; for (int i = 0; i < 48; i++) ok += (px[g_tac_sig[i][1] * 640 + g_tac_sig[i][0]] & 0xFFFFFF) == g_tac_rgb[i];
+    return ok >= 44;
+}
 static volatile int g_pause_shown, g_pause_hover;
 static volatile int g_ptr_x = 320, g_ptr_y = 240;       /* pointer position in 640x480, kept while the panel takes the input */
 /* The game's own pointer (copied from a capture): its tip is the mouse position. The host draws it over the OPTIONS button
@@ -829,6 +862,7 @@ static void menu_action(int id)
     case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
+    case OB_COMBAT: g_opt.combat = g_opt.combat >= 100 ? 25 : g_opt.combat >= 75 ? 100 : g_opt.combat >= 50 ? 75 : g_opt.combat >= 35 ? 50 : 35; break;
     case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
     case OB_RESUME: menu_open(0); return;          /* back to the game's own pause panel */
     default: return;
@@ -925,6 +959,8 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                     px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
             }
             g_pause_shown = vm->bpp == 8 && pause_panel_visible(px);
+            {   static int miss; int tv = vm->bpp == 8 && tactical_visible(px);  /* (a few frames' grace: the pointer may cover the label) */
+                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) g_tactical = 0; }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             if (g_paused) {
                 if (g_ovl_dirty) menu_render();
@@ -952,7 +988,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
-                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(px, 1, sizeof px, f); fclose(f); LOG("saved %s (mode %x)\n", fn, g_cur_mode); }
+                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(px, 1, sizeof px, f); fclose(f); LOG("saved %s (mode %x) tick %u\n", fn, g_cur_mode, *(volatile uint32_t *)(uintptr_t)0x04149554u); }
             }
         }
         DwmFlush();                                      /* wait for the compositor: one frame per monitor refresh */
@@ -990,8 +1026,16 @@ static uint32_t io_in(unsigned port, int size)
 {
     static unsigned retrace;
     (void)size;
-    if (port == 0x3DA) { retrace++; return ((retrace & 4) ? 8 : 0) | ((retrace & 2) ? 1 : 0); }   /* toggling retrace bits */
+    if (port == 0x3DA) {
+        static int plog = -1; static DWORD t0; static unsigned n;
+        if (plog < 0) plog = getenv("STTNG_HOST_PORTLOG") != NULL;
+        if (plog) { n++; DWORD t = GetTickCount(); if (t - t0 >= 1000) { LOG("  3DA reads/s %u\n", n); n = 0; t0 = t; } }
+        retrace++; return ((retrace & 4) ? 8 : 0) | ((retrace & 2) ? 1 : 0);   /* toggling retrace bits */
+    }
     if (port == 0x60) return g_key_port;
+    { static int plog = -1; static unsigned seen[1024];
+      if (plog < 0) plog = getenv("STTNG_HOST_PORTLOG") != NULL;
+      if (plog && port < 1024 && ++seen[port] && (seen[port] & (seen[port] - 1)) == 0) LOG("  IN port %03x read %u times\n", port, seen[port]); }
     return 0;
 }
 static void io_out(unsigned port, int size, uint32_t v)
@@ -1120,6 +1164,8 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
         if (g_paused) continue;                                                  /* options panel open: the game's clock stands still */
+        if (g_tactical && g_opt.combat < 100) {                                  /* combat speed: pass on only that share of the ticks */
+            static int acc; acc += g_opt.combat; if (acc < 100) continue; acc -= 100; }
         if (g_pend_tick) g_ticks_skipped++;                                      /* the previous tick was never taken: coalesce, like a masked PIC */
         g_pend_tick = 1;
     }

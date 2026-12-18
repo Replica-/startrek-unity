@@ -365,3 +365,11 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - Crash on the TACTICAL button: a REP MOVSD (obj1+0x6629) read 3 bytes past the end of a DPMI 0501 block into the next,
   uncommitted page. DOS has memory there, so the game never noticed. Each block is now backed up to a 64 KB boundary with
   at least 64 KB to spare after its end.
+- **Combat speed.** Ships in tactical turned through 180 degrees in about a quarter of a second. Tactical combat runs on the
+  game's 72.8 Hz clock (counter obj2+0x69554, +4 per tick), not on frames: ship power regenerates at the same rate whether the
+  game draws 35 or 10 frames a second. On the PCs of its day, or in DOSBox, the game could not keep up with that clock, so
+  combat ran in slow motion. While the tactical screen is up (recognised by 48 pixels of its top bar, `g_tac_sig`), the host
+  passes on only `combat_speed` percent of the clock ticks: COMBAT SPEED in the options panel (25/35/50/75/100 %, default 50),
+  `[game] combat_speed` in the ini.
+- Test helpers: `STTNG_HOST_PORTLOG` (port reads), `STTNG_HOST_FRAMELOG` (game clock at each frame start),
+  `STTNG_HOST_THROTTLE=<ms>` (slow the game's drawing after 32 s); saved shots log the game clock.
