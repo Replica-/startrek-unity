@@ -270,3 +270,19 @@ buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample
   registered. Hardlinking the FVFs into game/STTNG made no difference.
 - Next: find what registers loose files in that table (the `%s*.*` / `%s%s` scan strings near the `teaser.fvf`/`title.fvf`/
   `shiptour.fvf` strings, and the "To play the cinematic sequence..." message), then make the host or the INI satisfy it.
+
+### Movies: loose-file registration found, decoder needs segment registers (stopped here)
+
+- Root cause of the miss: the resource table only has files registered by obj1+0x10f11(name) (single file under the CD path, as
+  done for `legaleze.spr`) or by the directory scan obj1+0x10e1b. Nothing registers the CD-root `.FVF` files, so the game's own
+  intro (obj1+0x3c2e plays teaser, title) fails fast. Calling `c:10f11:8a3` (registers "teaser.fvf") before `c:a1c6:8a3` makes
+  the file open and the player continue.
+- The player then needs DPMI 0000/0003/0006/0007 (fake LDT descriptors, selector increment, get/set base): implemented with the
+  same fake-selector table as DOS blocks (64 entries). `mov fs/gs, sel` loads are emulated and FS:/GS: accesses are emulated in
+  the fault handler.
+- Blocker: the FVF decoder (obj1+0xd5740, ~2000 instructions, almost all `mov`) addresses its frame buffer and two tables through
+  ES:, FS: and GS: on every pixel. Windows has no LDT here (`NtSetInformationProcess(ProcessLdtInformation)` returns
+  STATUS_NOT_IMPLEMENTED), so each access is a fault: under 30k accesses/s, a frame takes minutes. Movies are therefore NOT
+  registered by default; they fail fast and the game carries on without them.
+- Way forward: translate or interpret obj1+0xd5740 and its siblings (jump table at obj2+0x968b0) with the segment bases folded
+  in, e.g. a small x86 interpreter for the ~25 mnemonics used, or a one-off binary translator that rewrites the jump table.

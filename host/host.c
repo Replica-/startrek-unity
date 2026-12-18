@@ -281,7 +281,7 @@ static int dos21(CONTEXT *c)
 /* ---- DOS memory pool (the only free low addresses: the gap between the two LE objects) ---- */
 static uint32_t g_pool_top = POOL_BASE;
 #define FAKE_SEL_BASE 0x1000u            /* invented selector values; segment loads of these are emulated */
-static uint32_t g_fake_base[16];         /* base address for fake selector FAKE_SEL_BASE + 8*n */
+static uint32_t g_fake_base[64];         /* base address for fake selector FAKE_SEL_BASE + 8*n */
 static int g_nfake;
 static uint32_t g_vseg[6];               /* virtual segment base for ES CS SS DS FS GS (0 = flat) */
 
@@ -844,11 +844,21 @@ static int dos_int(uint8_t n, CONTEXT *c)
         if (ah == 0x0F) { SET_AX(c, 0x5003); c->Ebx &= 0xFFFF00FF; return 1; }   /* get video mode: 80 cols, mode 3 */
     } else if (n == 0x31) {                                              /* DPMI */
         switch (ax) {
-        case 0x0006: c->Ecx = 0; c->Edx = 0; CF_CLEAR(c); return 1;     /* segment base: flat, 0 */
-        case 0x0007: case 0x0008: case 0x0009: CF_CLEAR(c); return 1;   /* set base/limit/rights: flat model, ignore */
+        case 0x0006: {                                                   /* segment base */
+            uint32_t sv = c->Ebx & 0xFFFF, b = 0;
+            if (sv >= FAKE_SEL_BASE && sv < FAKE_SEL_BASE + 8 * 64) b = g_fake_base[(sv - FAKE_SEL_BASE) / 8];
+            c->Ecx = b >> 16; c->Edx = b & 0xFFFF; CF_CLEAR(c); return 1;
+        }
+        case 0x0007: {                                                   /* set base: our fake selectors remember it */
+            uint32_t sv = c->Ebx & 0xFFFF;
+            if (sv >= FAKE_SEL_BASE && sv < FAKE_SEL_BASE + 8 * 64) g_fake_base[(sv - FAKE_SEL_BASE) / 8] = (c->Ecx << 16) | (c->Edx & 0xFFFF);
+            CF_CLEAR(c); return 1;
+        }
+        case 0x0003: SET_AX(c, 8); CF_CLEAR(c); return 1;                 /* selector increment */
+        case 0x0008: case 0x0009: CF_CLEAR(c); return 1;                 /* limit/rights: flat model, ignore */
         case 0x0100: {                                                   /* allocate DOS memory: BX paragraphs */
             uint32_t a = pool_alloc((c->Ebx & 0xFFFF) * 16);
-            if (!a || g_nfake >= 16) { CF_SET(c); SET_AX(c, 8); c->Ebx = (POOL_END - g_pool_top) / 16; return 1; }
+            if (!a || g_nfake >= 64) { CF_SET(c); SET_AX(c, 8); c->Ebx = (POOL_END - g_pool_top) / 16; return 1; }
             g_fake_base[g_nfake] = a;
             SET_AX(c, a >> 4); c->Edx = FAKE_SEL_BASE + 8 * g_nfake++; CF_CLEAR(c);
             LOG("  DOS memory block %lu paragraphs at 0x%x (segment %04x, fake selector %04lx)\n", c->Ebx & 0xFFFF, a, a >> 4, c->Edx);
@@ -856,7 +866,13 @@ static int dos_int(uint8_t n, CONTEXT *c)
         }
         case 0x0101: CF_CLEAR(c); return 1;                                    /* free DOS memory (pool is never reused) */
         case 0x0300: return dpmi_rm_int(c);                                    /* simulate real-mode interrupt */
-        case 0x0000: LOG("  DPMI allocate LDT descriptor: refused (no LDT in 32-bit Windows processes)\n"); CF_SET(c); SET_AX(c, 0x8011); return 1;
+        case 0x0000: {                                                   /* allocate CX descriptors -> fake selectors (base 0 until set) */
+            unsigned cnt = c->Ecx & 0xFFFF;
+            if (!cnt || g_nfake + cnt > 64) { CF_SET(c); SET_AX(c, 0x8011); return 1; }
+            SET_AX(c, FAKE_SEL_BASE + 8 * g_nfake);
+            for (unsigned i = 0; i < cnt; i++) g_fake_base[g_nfake++] = 0;
+            CF_CLEAR(c); return 1;
+        }
         case 0x0001: CF_CLEAR(c); return 1;                                    /* free descriptor */
         case 0x0200: c->Ecx = 0xF000; c->Edx = 0xFEA5; CF_CLEAR(c); return 1;  /* get real-mode vector: fake BIOS entry */
         case 0x0201: CF_CLEAR(c); return 1;                                    /* set real-mode vector: ignored */
@@ -958,7 +974,7 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
             const uint8_t *m = ip + j + 1; int sreg = (m[0] >> 3) & 7; uint32_t v = 0, ea; int len = modrm_ea(m, c, &ea);
             if (len < 0) v = *reg32(c, m[0] & 7) & 0xFFFF; else { v = *(const uint16_t *)(uintptr_t)ea; }
             int ilen = j + 1 + (len < 0 ? 1 : len);
-            if (v >= FAKE_SEL_BASE && v < FAKE_SEL_BASE + 8 * 16 && sreg < 6) {
+            if (v >= FAKE_SEL_BASE && v < FAKE_SEL_BASE + 8 * 64 && sreg < 6) {
                 g_vseg[sreg] = g_fake_base[(v - FAKE_SEL_BASE) / 8];
                 c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -977,17 +993,23 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
             c->Eip += j + 1 + (imm ? 1 : 0); return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
-    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
-        ep->ExceptionRecord->ExceptionInformation[1] < 0x10000) {
+    int fsgs_pre = 0;   /* an FS:/GS: override with an invented selector loaded (the FVF decoder uses them for its tables) */
+    { int j = 0; while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26 || ip[j] == 0x64 || ip[j] == 0x65) { if (ip[j] == 0x64 && g_vseg[4]) fsgs_pre = 1; if (ip[j] == 0x65 && g_vseg[5]) fsgs_pre = 1; j++; } }
+    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_PRIV_INSTRUCTION) && ep->ExceptionRecord->NumberParameters >= 0 &&
+        (fsgs_pre || (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 && ep->ExceptionRecord->ExceptionInformation[1] < 0x10000))) {
         /* ES:[reg...] through an invented ES selector (a DPMI 0100 DOS-memory block): there is nothing to patch, so run the
          * common load/store forms here with the block's base added. */
         int j = 0, es = 0, w16 = 0;
-        while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26) { if (ip[j] == 0x26) es = 1; if (ip[j] == 0x66) w16 = 1; j++; }
+        uint32_t fsgs_base = 0;
+        while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26 || ip[j] == 0x64 || ip[j] == 0x65) {
+            if (ip[j] == 0x26) es = 1; if (ip[j] == 0x66) w16 = 1;
+            if (ip[j] == 0x64) fsgs_base = g_vseg[4]; if (ip[j] == 0x65) fsgs_base = g_vseg[5];
+            j++; }
         /* The same emulation covers register-addressed accesses to the BIOS data area (0x400-0x4FF), e.g. the keyboard handler
          * storing into the key ring: base is then the host's BDA copy. */
-        uintptr_t fa = ep->ExceptionRecord->ExceptionInformation[1];
-        uint32_t ebase = (es && g_vseg[0]) ? g_vseg[0] : 0;
-        int bda = !ebase && fa >= 0x400 && fa < 0x500;
+        uintptr_t fa = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+        uint32_t ebase = fsgs_base ? fsgs_base : (es && g_vseg[0]) ? g_vseg[0] : 0;
+        int bda = !ebase && !fsgs_pre && fa >= 0x400 && fa < 0x500;
         if (bda) ebase = (uint32_t)(uintptr_t)g_bda - 0x400;
         if (ebase) {
             uint8_t o = ip[j]; int two = (o == 0x0F), o2 = two ? ip[j + 1] : 0; const uint8_t *m = ip + j + 1 + two; uint32_t ea;
@@ -1007,6 +1029,7 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
                 else if (!two && o == 0xC7 && rg == 0) { if (w16) { *(uint16_t *)p = *(uint16_t *)(m + n); ilen += 2; } else { *(uint32_t *)p = *(uint32_t *)(m + n); ilen += 4; } done = 1; }
                 else if (!two && o == 0xC6 && rg == 0) { *p = m[n]; ilen += 1; done = 1; }
             }
+            if (done && fsgs_pre) { static unsigned long nfs; if ((++nfs & 0xFFFFF) == 0) LOG("  fs/gs emulated accesses: %lu\n", nfs); }
             if (done) { c->Eip += ilen; return EXCEPTION_CONTINUE_EXECUTION; }
         }
     }
