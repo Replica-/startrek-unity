@@ -353,7 +353,10 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   8-bit is now only the movie sound (0x100). Seen so far: 0x100 movie (8-bit mono), 0x300 music (16-bit mono), 0x110 streamed
   effects and 0x4110 one-shot effects (16-bit stereo).
 - Audio: 6 x 288-frame buffers (~39 ms) and a time-critical sound thread, as a margin against crackles from late refills.
-- **F10 options panel**, drawn into the picture in the style of the game's pause panel (grey frame, blue LCARS screen, grey
+- **Options panel** (OPTIONS button on the game's Esc pause panel; it replaced the F10 key), drawn in the style of the game's pause panel (grey frame, blue LCARS screen, grey
   buttons): fullscreen, shape (4:3 / sharp / stretch), smooth scaling, window size, volume, sound on/off, intro movies, quit,
-  resume. The game is paused while it is open (no timer ticks, the mixer stands still, input goes to the panel). Esc or F10
+  resume. The game is paused while it is open (no timer ticks, the mixer stands still, input goes to the panel). Esc or RESUME
   closes it. Script event `ms:o:` toggles it in headless tests.
+- The game's pause panel is recognised by 64 of its pixels (`g_pause_sig`, captured from the game; 52 must match, since the
+  pointer or a lit button may cover some). While it is up, the host draws an OPTIONS button in its empty bottom-left corner
+  (146,430)-(286,466), beside RESUME; a click there opens the options panel and is kept from the game.

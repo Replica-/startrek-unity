@@ -635,7 +635,7 @@ static void disp_window_scale(HWND h, int k)
     SetWindowPos(h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
     g_disp_dirty = 1;
 }
-/* ---- Options panel (F10), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
+/* ---- Options panel (OPTIONS on the game's Esc panel), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
  * with a blue LCARS border and blue rounded items, grey buttons with pale yellow labels below. 640x480 coordinates. ---- */
 enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_QUIT, OB_RESUME };
 static struct { RECT r; int id; } g_ob[16]; static int g_nob;
@@ -723,7 +723,7 @@ static void menu_render(void)
     { RECT cut = { SX0 + 22, SY1 - 80, SX1 - 22, SY1 - 50 }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &cut, k); DeleteObject(k); }
     { RECT t = { SX0 + 30, SY0 + 30, SX1 - 30, SY0 + 76 }; menu_text(dc, fbig, "DISPLAY", t, lb, DT_CENTER); }
     { RECT t1 = { SX0 + 30, SY0 + 82, SX1 - 30, SY0 + 102 }, t2 = { SX0 + 30, SY0 + 104, SX1 - 30, SY0 + 124 };
-      menu_text(dc, ftitle, "F10 or ESC: back to the game", t1, RGB(18, 90, 170), DT_CENTER);
+      menu_text(dc, ftitle, "ESC or RESUME: back to the game", t1, RGB(18, 90, 170), DT_CENTER);
       menu_text(dc, ftitle, "ALT+ENTER: fullscreen    CTRL+M: sound on/off", t2, RGB(18, 90, 170), DT_CENTER); }
     char b2[24], b4[24]; RECT cr0 = { 0 };
     snprintf(b2, sizeof b2, "SHAPE %s", menu_scale_name());
@@ -753,6 +753,50 @@ static void menu_render(void)
     for (int i = 0; i < 640 * 480; i++) g_ovl[i] = bits[i] & 0xFFFFFF;
     g_ovl_dirty = 0;
 }
+static const uint32_t g_pause_sig[64][3] = {   /* x, y, RGB of the game's pause panel (captured from the game) */
+    {237,161,0x000000}, {342,22,0x000000}, {162,341,0x61615d}, {157,346,0x303030},
+    {501,64,0x404040}, {433,438,0x404040}, {502,302,0x505050}, {387,462,0x404040},
+    {165,337,0x61615d}, {479,21,0x000000}, {224,342,0x383838}, {123,43,0x505050},
+    {259,334,0x303030}, {374,96,0x000000}, {165,348,0x61615d}, {446,234,0x000000},
+    {503,317,0x303030}, {231,336,0x919179}, {209,200,0x000000}, {346,38,0x000000},
+    {135,125,0x303030}, {467,453,0x404040}, {479,446,0x404040}, {454,450,0x404040},
+    {313,123,0x000000}, {522,419,0x404040}, {502,314,0x505050}, {428,186,0x000000},
+    {389,133,0x208de2}, {159,333,0x303030}, {203,335,0x61615d}, {237,185,0x000000},
+    {385,457,0x404040}, {133,313,0x404040}, {334,237,0x000000}, {464,187,0x000000},
+    {252,344,0x303030}, {118,158,0x303030}, {469,457,0x404040}, {117,394,0x404040},
+    {409,38,0x000000}, {444,29,0x000000}, {428,31,0x000000}, {130,201,0x404040},
+    {519,79,0x303030}, {387,442,0x404040}, {226,123,0x000000}, {430,463,0x404040},
+    {390,441,0x404040}, {431,453,0x000000}, {230,170,0x000000}, {185,352,0x303030},
+    {425,457,0x000000}, {409,440,0x404040}, {121,97,0x404040}, {521,139,0x505050},
+    {131,445,0x303030}, {173,338,0x303030}, {162,97,0x208de2}, {448,447,0x404040},
+    {222,340,0x404040}, {522,459,0x404040}, {271,349,0x61615d}, {343,34,0x000000}
+};
+/* The game's own pause panel (Esc) is recognised by 64 of its pixels; while it is up the host adds an OPTIONS button in its
+ * empty bottom-left corner, beside RESUME, which opens the options panel. */
+static volatile int g_pause_shown, g_pause_hover;
+static const RECT g_pause_btn = { 146, 430, 286, 466 };
+static int pause_panel_visible(const uint32_t *px)
+{
+    int ok = 0; for (int i = 0; i < 64; i++) ok += (px[g_pause_sig[i][1] * 640 + g_pause_sig[i][0]] & 0xFFFFFF) == g_pause_sig[i][2];
+    return ok >= 52;                                      /* the pointer or a lit button may cover a few */
+}
+static void pause_button_draw(uint32_t *px, int hover)
+{
+    static HDC dc; static uint32_t *bits; static HFONT f; static int drawn = -1;
+    enum { W = 140, H = 36 };
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        f = menu_font(21, FW_SEMIBOLD, 0);
+    }
+    if (drawn != hover) {
+        RECT all = { 0, 0, W, H }; HBRUSH g = CreateSolidBrush(RGB(64, 64, 64)); FillRect(dc, &all, g); DeleteObject(g);
+        int n = g_nob; menu_button(dc, f, 0, 0, 0, W, H, "OPTIONS", hover, 0); g_nob = n;   /* (don't add it to the panel's list) */
+        GdiFlush(); drawn = hover;
+    }
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[(g_pause_btn.top + y) * 640 + g_pause_btn.left + x] = bits[y * W + x] & 0xFFFFFF;
+}
 static void menu_open(int on)
 {
     if (on == g_paused) return;
@@ -772,7 +816,7 @@ static void menu_action(int id)
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
     case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
-    case OB_RESUME: menu_open(0); return;
+    case OB_RESUME: menu_open(0); return;          /* back to the game's own pause panel */
     default: return;
     }
     opt_save(); g_ovl_dirty = 1; g_disp_dirty = 1;
@@ -780,8 +824,14 @@ static void menu_action(int id)
 /* Pointer input while the panel is open; returns 1 if the panel took it. */
 static int menu_pointer(int px, int py, uint32_t buttons)
 {
-    static uint32_t last;
-    if (!g_paused) { last = buttons; return 0; }
+    static uint32_t last, swallow;
+    if (!g_paused) {
+        int in = g_pause_shown && px >= g_pause_btn.left && px < g_pause_btn.right && py >= g_pause_btn.top && py < g_pause_btn.bottom;
+        g_pause_hover = in;
+        if (in && (buttons & 1) && !(last & 1)) { last = buttons; swallow = 1; menu_open(1); return 1; }
+        if (swallow) { if (!(buttons & 1)) swallow = 0; last = buttons; return 1; }   /* keep the click's release from the game too */
+        last = buttons; return 0;
+    }
     int hov = 0; for (int i = 0; i < g_nob; i++) if (px >= g_ob[i].r.left && px < g_ob[i].r.right && py >= g_ob[i].r.top && py < g_ob[i].r.bottom) hov = g_ob[i].id;
     if (hov != g_menu_hover) { g_menu_hover = hov; g_ovl_dirty = 1; }
     if ((buttons & 1) && !(last & 1) && hov) menu_action(hov);
@@ -793,12 +843,12 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_SIZE) g_disp_dirty = 1;
     if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }   /* the game draws its own pointer */
     if ((m == WM_SYSKEYDOWN || m == WM_KEYDOWN) && !(l & 0x40000000)) {   /* host keys: never passed to the game */
-        if (w == VK_F10) { menu_open(!g_paused); return 0; }
         if (g_paused && w == VK_ESCAPE) { menu_open(0); return 0; }
         if (w == VK_RETURN && (l & 0x20000000)) { g_opt.fullscreen ^= 1; disp_apply_fullscreen(h); opt_save(); return 0; }
         if (w == 'M' && (GetKeyState(VK_CONTROL) & 0x8000)) { g_opt.mute ^= 1; opt_save(); return 0; }
     }
-    if ((m == WM_SYSKEYUP || m == WM_KEYUP) && (w == VK_F10 || (w == VK_RETURN && (l & 0x20000000)))) return 0;
+    if ((m == WM_SYSKEYUP || m == WM_KEYUP) && g_paused && w == VK_ESCAPE) return 0;
+    if ((m == WM_SYSKEYUP || m == WM_KEYUP) && w == VK_RETURN && (l & 0x20000000)) return 0;
     if (m == WM_CLOSE || m == WM_DESTROY) { LOG("window closed\n"); ExitProcess(0); }
     if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
         unsigned sc = (l >> 16) & 0xFF, up = (m == WM_KEYUP || m == WM_SYSKEYUP);
@@ -826,7 +876,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
     RegisterClassA(&wc);
     RECT r = {0, 0, 1280, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     int headless = getenv("STTNG_HOST_HEADLESS") != NULL;           /* testing: window is never shown, frames can still be captured */
-    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)   [F10: options]", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
+    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     LOG("display window %p (error %lu, %s)\n", (void *)hw, hw ? 0UL : GetLastError(), headless ? "hidden" : "visible");
     if (!hw) return 1;
@@ -859,6 +909,8 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 for (int i = 0; i < 640 * 480; i++) { unsigned v = s[i]; unsigned rr = (v >> 11) & 31, gg = (v >> 5) & 63, bb = v & 31;
                     px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
             }
+            g_pause_shown = vm->bpp == 8 && pause_panel_visible(px);
+            if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             if (g_paused) {
                 if (g_ovl_dirty) menu_render();
                 for (int i = 0; i < 640 * 480; i++) { uint32_t o = g_ovl[i]; px[i] = o == 0xFF00FF ? (px[i] >> 2) & 0x3F3F3F : o; }
