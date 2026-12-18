@@ -360,3 +360,5 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - The game's pause panel is recognised by 64 of its pixels (`g_pause_sig`, captured from the game; 52 must match, since the
   pointer or a lit button may cover some). While it is up, the host draws an OPTIONS button in its empty bottom-left corner
   (146,430)-(286,466), beside RESUME; a click there opens the options panel and is kept from the game.
+- The game draws its own pointer into the picture, so the OPTIONS button and the options panel covered it; the host draws a copy
+  of it (`g_arrow`, taken from a capture; tip at the mouse position) on top whenever the pointer is over either.

@@ -774,6 +774,20 @@ static const uint32_t g_pause_sig[64][3] = {   /* x, y, RGB of the game's pause 
 /* The game's own pause panel (Esc) is recognised by 64 of its pixels; while it is up the host adds an OPTIONS button in its
  * empty bottom-left corner, beside RESUME, which opens the options panel. */
 static volatile int g_pause_shown, g_pause_hover;
+static volatile int g_ptr_x = 320, g_ptr_y = 240;       /* pointer position in 640x480, kept while the panel takes the input */
+/* The game's own pointer (copied from a capture): its tip is the mouse position. The host draws it over the OPTIONS button
+ * and the options panel, which would otherwise hide the game's pointer. 'o' white, 'x' black, '.' transparent. */
+static const char *const g_arrow[16] = {
+    "oo", "oxo", "oxxo", "oxxxo", "oxxxxo", "oxxxxxo", "oxxxxxxo", "oxxxxxxxo", "oxxxxxxxxo", "oxxxxxooooo",
+    "oxxoxxo", "oxo.oxxo", "oo..oxxo", ".....oxxo", ".....oxxo", "......ooo" };
+static void pointer_draw(uint32_t *px, int x0, int y0)
+{
+    for (int y = 0; y < 16; y++) for (int x = 0; g_arrow[y][x]; x++) {
+        int X = x0 + x, Y = y0 + y; char c = g_arrow[y][x];
+        if (c == '.' || X < 0 || X >= 640 || Y < 0 || Y >= 480) continue;
+        px[Y * 640 + X] = c == 'o' ? 0xFFFFFF : 0x000000;
+    }
+}
 static const RECT g_pause_btn = { 146, 430, 286, 466 };
 static int pause_panel_visible(const uint32_t *px)
 {
@@ -825,6 +839,7 @@ static void menu_action(int id)
 static int menu_pointer(int px, int py, uint32_t buttons)
 {
     static uint32_t last, swallow;
+    g_ptr_x = px < 0 ? 0 : px > 639 ? 639 : px; g_ptr_y = py < 0 ? 0 : py > 479 ? 479 : py;   /* clamped like input_mouse */
     if (!g_paused) {
         int in = g_pause_shown && px >= g_pause_btn.left && px < g_pause_btn.right && py >= g_pause_btn.top && py < g_pause_btn.bottom;
         g_pause_hover = in;
@@ -915,6 +930,9 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 if (g_ovl_dirty) menu_render();
                 for (int i = 0; i < 640 * 480; i++) { uint32_t o = g_ovl[i]; px[i] = o == 0xFF00FF ? (px[i] >> 2) & 0x3F3F3F : o; }
             }
+            {   int x = g_ptr_x, y = g_ptr_y;                    /* our button or panel covers the game's pointer: draw it on top */
+                int over_btn = g_pause_shown && !g_paused && x + 11 > g_pause_btn.left && x < g_pause_btn.right && y + 16 > g_pause_btn.top && y < g_pause_btn.bottom;
+                if (g_paused || over_btn) pointer_draw(px, x, y); }
             RECT cr, dr = disp_dest(hw); GetClientRect(hw, &cr);
             if (InterlockedExchange(&g_disp_dirty, 0)) FillRect(dc, &cr, (HBRUSH)GetStockObject(BLACK_BRUSH));
             int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
