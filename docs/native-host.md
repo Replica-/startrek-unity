@@ -43,3 +43,27 @@ is cheap: load `STTNG.OVL`, handle INT 21h/31h/10h, show the first screen, with 
 2. Prove the loader: map objects, apply fixups, run to the first VBE call, dump the framebuffer.
 3. Add DOS/DPMI/video until the intro draws; then timer, mouse, keyboard.
 4. Sound last (OPL + SB DMA); movies via `PLAYER.OVL` or a replacement.
+
+## Milestone 1 result (host\host.c, 32-bit mingw build via host\build.ps1)
+
+Run: `cd game\STTNG; ..\..\host\sttng-host.exe STTNG.OVL`
+
+Works:
+- Finds the LE header (stub at `0x352A4`, LE at `0x38194`), maps object 1 at `0x10000` and object 2 at `0xF0000`
+  with `VirtualAlloc`, loads all 371 pages (page data starts at stub offset + `0x42E00`).
+- Applies all 29,699 internal fixups (19 of them straddle a page boundary and patch the end of the previous page).
+- Jumps to the entry point on the game's own stack. The entry code is the Watcom startup
+  (`WATCOM C/C++32 Run-Time system` banner, so offsets and fixups are right) and **executes natively**.
+- A vectored exception handler turns privileged instructions and `INT n` into host calls. So far handled:
+  `STI`/`CLI`, `INT 21h AH=30h` (DOS version), `INT 21h AX=FF00h` (DOS/4G identify; return AL != 0),
+  `INT 31h AX=0006h` (segment base = 0 in the flat model).
+
+Where it stops (next work):
+- `66 26 8B 0D 2C 00 00 00` = `mov cx, es:[0x2C]` at obj1+`0xA26C2`. The startup reads the DOS PSP (environment segment at
+  PSP+2Ch, command tail at PSP+80h) through `ES`. DOS/4G gives the program a PSP selector; Windows gives us a flat ES with
+  base 0, and page 0 can't be mapped. 64-bit Windows also has no LDT support to create a selector with another base.
+- Plan: **patch the few ES-override sites**. The 32-bit displacement of each `26 .. disp32` access in the startup/runtime
+  is rewritten to point at a PSP block that the host allocates (data-driven patch list; the runtime uses it only for
+  environment and command line). The same trick applies to any other segment-override use found by scanning for
+  `26/64/65` prefixes with absolute displacements.
+- After that: more DPMI calls (memory, interrupt vectors, real-mode callbacks), DOS file I/O, then the first `INT 10h`/VBE call.

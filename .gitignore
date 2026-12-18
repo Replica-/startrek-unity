@@ -22,3 +22,7 @@ dosbox/mapper.map
 
 # analysis traces
 /traces/
+
+# native host build output
+/host/*.exe
+host.log
