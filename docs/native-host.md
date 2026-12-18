@@ -363,5 +363,5 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - The game draws its own pointer into the picture, so the OPTIONS button and the options panel covered it; the host draws a copy
   of it (`g_arrow`, taken from a capture; tip at the mouse position) on top whenever the pointer is over either.
 - Crash on the TACTICAL button: a REP MOVSD (obj1+0x6629) read 3 bytes past the end of a DPMI 0501 block into the next,
-  uncommitted page. DOS has memory there, so the game never noticed. Each block is now backed up to its 64 KB boundary with
-  at least one spare page.
+  uncommitted page. DOS has memory there, so the game never noticed. Each block is now backed up to a 64 KB boundary with
+  at least 64 KB to spare after its end.
