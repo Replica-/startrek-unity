@@ -315,6 +315,14 @@ static int vbe_modeinfo(uint8_t *b, unsigned mode)
     return 1;
 }
 
+static volatile uint8_t g_kq[128]; static volatile unsigned g_kq_head, g_kq_tail;
+static volatile uint32_t g_key_port;                   /* what port 60h reads while the keyboard ISR runs */
+static volatile uint32_t g_mx = 2560, g_my = 1920, g_mb;   /* mouse position in the game's units (8 per pixel) and button bits */
+static volatile uint32_t g_mpend;                      /* pending callback event mask (1 move, 2/4 left down/up, 8/0x10 right down/up) */
+static uint32_t g_mcb, g_mcb_mask;                     /* INT 33h AX=000Ch: user callback and call mask */
+static volatile uint32_t g_mcount[2][2], g_mpos[2][2][2];   /* [press|release][button] event counts and positions (AX=5, AX=6) */
+static void key_push(uint8_t sc) { unsigned t = g_kq_tail; if (((t + 1) & 127) != g_kq_head) { g_kq[t] = sc; g_kq_tail = (t + 1) & 127; } }
+
 /* ---- Display: banked VGA window -> Win32 window ----
  * The game draws through one 64 KB window at 0xA0000 and moves it with VBE 4F05h. We keep a full frame buffer; on a bank change
  * the window is saved into its bank and the new bank loaded, so the buffer plus the live window is always the whole picture.
@@ -341,9 +349,58 @@ static void disp_pal_write(unsigned port, uint32_t v)
     g_pal[g_pal_idx & 0xFF][g_pal_sub] = v & 0x3F;
     if (++g_pal_sub == 3) { g_pal_sub = 0; g_pal_idx++; }
 }
+/* Mouse state change in screen pixels (0..639, 0..479) and button bits (1 left, 2 right). */
+static void input_mouse(int px, int py, uint32_t buttons)
+{
+    if (px < 0) px = 0;
+    if (px > 639) px = 639;
+    if (py < 0) py = 0;
+    if (py > 479) py = 479;
+    uint32_t ev = 0, nx = px * 8, ny = py * 8;
+    if (nx != g_mx || ny != g_my) ev |= 1;
+    g_mx = nx; g_my = ny;
+    uint32_t ch = buttons ^ g_mb;
+    for (int bt = 0; bt < 2; bt++) if (ch & (1u << bt)) {      /* INT 33h AX=5/6 bookkeeping: counts and position at the event */
+        int down = (buttons >> bt) & 1; g_mcount[down ? 0 : 1][bt]++; g_mpos[down ? 0 : 1][bt][0] = nx; g_mpos[down ? 0 : 1][bt][1] = ny; }
+    if (ch & 1) ev |= (buttons & 1) ? 2 : 4;
+    if (ch & 2) ev |= (buttons & 2) ? 8 : 0x10;
+    g_mb = buttons; g_mpend |= ev;
+}
+/* STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..." drives input without any window messages (headless testing). */
+static void input_script(void)
+{
+    static const char *sp; static DWORD t0; static int init;
+    if (!init) { init = 1; sp = getenv("STTNG_HOST_SCRIPT"); t0 = GetTickCount(); }
+    while (sp && *sp) {
+        unsigned ms = 0; char kind = 0; int a = 0, b = 0, c2 = 0, n = 0;
+        if (sscanf(sp, "%u:%c:%n", &ms, &kind, &n) < 2) { sp = NULL; break; }
+        if (GetTickCount() - t0 < ms) break;
+        sp += n;
+        if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
+        else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); input_mouse(a, b, c2); }
+        sp += n; if (*sp == ';') sp++;
+        LOG("script input: %c at %ums\n", kind, ms);
+    }
+}
 static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_CLOSE || m == WM_DESTROY) { LOG("window closed\n"); ExitProcess(0); }
+    if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
+        unsigned sc = (l >> 16) & 0xFF, up = (m == WM_KEYUP || m == WM_SYSKEYUP);
+        if (!up && (l & 0x40000000)) return 0;                          /* auto-repeat: the game does its own */
+        if (w == VK_PAUSE) return 0;
+        if (l & 0x01000000) key_push(0xE0);                             /* extended key prefix */
+        key_push((uint8_t)(sc | (up ? 0x80 : 0)));
+        return 0;                                                       /* swallow, incl. Alt (no menu activation) */
+    }
+    if (m == WM_MOUSEMOVE || (m >= WM_LBUTTONDOWN && m <= WM_RBUTTONUP)) {
+        RECT cr; GetClientRect(h, &cr);
+        int px = (int)(short)LOWORD(l) * 640 / (cr.right ? cr.right : 1), py = (int)(short)HIWORD(l) * 480 / (cr.bottom ? cr.bottom : 1);
+        uint32_t b = g_mb;
+        if (m == WM_LBUTTONDOWN) b |= 1; else if (m == WM_LBUTTONUP) b &= ~1u; else if (m == WM_RBUTTONDOWN) b |= 2; else if (m == WM_RBUTTONUP) b &= ~2u;
+        input_mouse(px, py, b);
+        return 0;
+    }
     return DefWindowProcA(h, m, w, l);
 }
 static DWORD WINAPI disp_thread(LPVOID unused)
@@ -352,14 +409,18 @@ static DWORD WINAPI disp_thread(LPVOID unused)
     WNDCLASSA wc = {0}; wc.lpfnWndProc = disp_wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "sttng_host"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
     RECT r = {0, 0, 1280, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    int headless = getenv("STTNG_HOST_HEADLESS") != NULL;           /* testing: window is never shown, frames can still be captured */
+    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    LOG("display window %p (error %lu, %s)\n", (void *)hw, hw ? 0UL : GetLastError(), headless ? "hidden" : "visible");
+    if (!hw) return 1;
     static uint32_t px[640 * 480]; static uint8_t snap[FB_SIZE];
     BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 640; bi.bmiHeader.biHeight = -480;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
     HDC dc = GetDC(hw);
     for (;;) {
         MSG msg; while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+        input_script();
         const VMODE *vm = find_mode(g_cur_mode);
         if (vm) {
             unsigned bank = g_bank;
@@ -377,7 +438,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
             g_frames_shown++;
             const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
-            if (shot && (g_frames_shown == 120 || g_frames_shown == 360 || g_frames_shown == 720)) {
+            if (shot && (g_frames_shown % 240 == 0 && g_frames_shown <= 240 * 12)) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
@@ -392,7 +453,7 @@ static void disp_set_mode(unsigned mode, int clear)
 {
     if (clear) { memset(g_fb, 0, sizeof g_fb); memset((void *)(uintptr_t)VIDEO_BASE, 0, 0x10000); g_bank = 0; }
     g_cur_mode = mode;
-    if (!g_disp_started && find_mode(mode)) { g_disp_started = 1; CreateThread(NULL, 0, disp_thread, NULL, 0, NULL); }
+    if (!g_disp_started && find_mode(mode) && !getenv("STTNG_HOST_NODISP")) { g_disp_started = 1; CreateThread(NULL, 0, disp_thread, NULL, 0, NULL); }
 }
 
 /* DPMI 0300: simulate a real-mode interrupt. Only the video BIOS is answered. */
@@ -420,7 +481,7 @@ static uint32_t io_in(unsigned port, int size)
     static unsigned retrace;
     (void)size;
     if (port == 0x3DA) { retrace++; return ((retrace & 4) ? 8 : 0) | ((retrace & 2) ? 1 : 0); }   /* toggling retrace bits */
-    if (port == 0x60) return 0;
+    if (port == 0x60) return g_key_port;
     return 0;
 }
 static void io_out(unsigned port, int size, uint32_t v)
@@ -452,16 +513,75 @@ static volatile uint32_t g_isr_handler;                /* the game's INT 08h han
 static volatile unsigned g_ticks_lost;
 static volatile unsigned g_ticks_delivered, g_ticks_skipped;
 
+/* ---- Interrupt delivery ----
+ * The game's interrupt handlers (INT 08h timer, INT 09h keyboard, the INT 33h mouse callback) must run on the game's own thread.
+ * Injecting them from another thread with SetThreadContext is unsafe: if the thread is in the middle of a trap (INT, IN, OUT, a
+ * fault) Windows mixes the new context with the old exception and eventually fast-fails the process. So the timer thread only
+ * marks events as pending. They are delivered from inside the vectored exception handler, where the context is valid and
+ * ours to edit: the game executes a trapping instruction every few microseconds (INT 33h polls, port I/O, ...). If it has
+ * not trapped for a while, the timer thread sets the trap flag; the next instruction then raises a single-step exception
+ * and the handler delivers. */
+static volatile uint32_t g_cb_ax, g_cb_bx, g_cb_cx, g_cb_dx;
+static uint8_t *g_cb_entry;                            /* stub: save regs, load callback registers, call [g_isr_handler], restore, iretd */
+static volatile LONG g_pend_tick;                      /* a PIT tick is waiting */
+static volatile LONGLONG g_pend_since;                 /* QPC when something started waiting */
+static volatile LONG g_step_req;                       /* the timer thread has set the trap flag */
+static LONGLONG g_qpf;
+
+static int pending_any(void)
+{
+    return g_pend_tick || (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) || (g_mpend && g_mcb);
+}
+/* Called with the exception context of the game thread: if an interrupt is due, set the context up to run its handler. */
+static void deliver_pending(CONTEXT *c)
+{
+    if (g_isr_active || c->Eip < g_obj[0].base || c->Eip >= g_obj[0].base + g_obj[0].vsize) return;
+    uint8_t *entry = NULL; uint32_t handler = 0;
+    if (g_kq_head != g_kq_tail && g_vec[9] && g_vec[9] != (uint32_t)(uintptr_t)g_iret_stub) {
+        g_key_port = g_kq[g_kq_head]; g_kq_head = (g_kq_head + 1) & 127; entry = g_isr_entry; handler = g_vec[9];
+    } else if (g_mpend && g_mcb) {
+        uint32_t m = g_mpend & g_mcb_mask; g_mpend = 0;
+        if (m) { g_cb_ax = m; g_cb_bx = g_mb; g_cb_cx = g_mx; g_cb_dx = g_my; entry = g_cb_entry; handler = g_mcb;
+                 static int nlog; if (nlog++ < 10) LOG("mouse callback: mask %x buttons %x at %u,%u -> %08x\n", m, g_mb, g_mx, g_my, handler); }
+    }
+    if (!entry && g_pend_tick) {
+        LARGE_INTEGER q; QueryPerformanceCounter(&q);
+        int masked = !g_vif && (q.QuadPart - g_cli_qpc) < g_qpf / 1000;     /* CLI is only honoured for 1 ms (POPFD can't be seen) */
+        uint32_t h8 = g_vec[8];
+        if (h8 && h8 != (uint32_t)(uintptr_t)g_iret_stub && !masked) { g_pend_tick = 0; entry = g_isr_entry; handler = h8; g_ticks_delivered++;
+            if (g_ticks_delivered <= 8) LOG("timer: tick %u delivered\n", g_ticks_delivered);
+            if ((g_ticks_delivered % 200) == 0) LOG("timer: %u ticks delivered, %u skipped\n", g_ticks_delivered, g_ticks_skipped); }
+    }
+    if (!entry) return;
+    uint32_t *sp = (uint32_t *)(uintptr_t)c->Esp;
+    g_isr_ret = c->Eip; g_isr_active = 1; memcpy(g_isr_vseg, g_vseg, sizeof g_vseg);
+    *--sp = c->EFlags & ~0x100u; *--sp = c->SegCs; *--sp = (uint32_t)(uintptr_t)g_isr_tramp;   /* IRETD frame back to the HLT trampoline */
+    c->Esp = (DWORD)(uintptr_t)sp; c->Eip = (DWORD)(uintptr_t)entry; g_isr_handler = handler; g_isr_started = 1;
+    g_pend_since = 0;
+}
+
 static DWORD WINAPI timer_thread(LPVOID unused)
 {
     LARGE_INTEGER f, now, next; (void)unused;
-    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&next);
+    QueryPerformanceFrequency(&f); g_qpf = f.QuadPart; QueryPerformanceCounter(&next);
     for (;;) {
         double period = (double)g_pit_div / 1193182.0;
         next.QuadPart += (LONGLONG)(period * (double)f.QuadPart);
         for (;;) {
             QueryPerformanceCounter(&now);
             LONGLONG left = next.QuadPart - now.QuadPart;
+            /* Anything waiting for more than 1 ms because the game isn't trapping: make it trap (single-step the next instruction). */
+            if (pending_any() && !g_isr_active) {
+                if (!g_pend_since) g_pend_since = now.QuadPart;
+                else if (now.QuadPart - g_pend_since > f.QuadPart / 1000 && (!g_step_req || now.QuadPart - g_pend_since > f.QuadPart / 100)) {
+                    SuspendThread(g_main_thread);
+                    CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL;
+                    if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= g_obj[0].base && cx.Eip < g_obj[0].base + g_obj[0].vsize) {
+                        cx.EFlags |= 0x100; SetThreadContext(g_main_thread, &cx); g_step_req = 1; g_pend_since = now.QuadPart;
+                    }
+                    ResumeThread(g_main_thread);
+                }
+            }
             if (left <= 0) break;
             if (left > f.QuadPart / 500) Sleep(1); else YieldProcessor();
         }
@@ -469,44 +589,10 @@ static DWORD WINAPI timer_thread(LPVOID unused)
         if (now.QuadPart - next.QuadPart > f.QuadPart / 5) next = now;           /* fell far behind: resync */
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
-        /* The usual idiom is PUSHFD / CLI / ... / POPFD, and POPFD can't restore IF in user mode (no fault to catch), so a
-         * CLI is only honoured for 1 ms: real critical sections in this game are microseconds long. */
-        int masked = !g_vif && (now.QuadPart - g_cli_qpc) < f.QuadPart / 1000;
-        if (masked || g_isr_active) {
-            if ((++g_ticks_skipped % 200) == 0) {
-                CONTEXT dc; dc.ContextFlags = CONTEXT_CONTROL; uint32_t eip = 0, esp = 0;
-                SuspendThread(g_main_thread); if (GetThreadContext(g_main_thread, &dc)) { eip = dc.Eip; esp = dc.Esp; } ResumeThread(g_main_thread);
-                uint32_t o3; const char *r3 = region_of(eip, &o3);
-                LOG("timer: %u skipped so far (vif=%d isr_active=%ld), %u delivered; main thread at %s+0x%x esp=%08x\n", g_ticks_skipped, (int)g_vif, (long)g_isr_active, g_ticks_delivered, r3, o3, esp);
-            }
-            continue;
-        }
-        int delivered_now = 0;
-        SuspendThread(g_main_thread);
-        CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(g_main_thread, &cx) && cx.Eip >= g_obj[0].base && cx.Eip < g_obj[0].base + g_obj[0].vsize && !g_isr_active) {
-            uint32_t *sp = (uint32_t *)(uintptr_t)cx.Esp;
-            g_isr_ret = cx.Eip; g_isr_active = 1; memcpy(g_isr_vseg, g_vseg, sizeof g_vseg);
-            *--sp = cx.EFlags;                      /* IRETD frame: EIP, CS, EFLAGS (handler pops them) */
-            *--sp = cx.SegCs;
-            *--sp = (uint32_t)(uintptr_t)g_isr_tramp;
-            cx.Esp = (DWORD)(uintptr_t)sp; cx.Eip = (DWORD)(uintptr_t)g_isr_entry; g_isr_handler = handler; g_isr_started = 0;
-            SetThreadContext(g_main_thread, &cx);
-            delivered_now = 1;
-            g_ticks_delivered++;
-            if (g_ticks_delivered <= 8) { uint32_t o4; const char *r4 = region_of(cx.Eip, &o4); LOG("timer: tick %u interrupts %s+0x%x esp=%08lx fl=%08lx cs=%lx\n", g_ticks_delivered, r4, o4, cx.Esp + 12, cx.EFlags, cx.SegCs); }
-            if ((g_ticks_delivered % 200) == 0) LOG("timer: %u ticks delivered, %u skipped\n", g_ticks_delivered, g_ticks_skipped);
-        } else g_ticks_skipped++;
-        ResumeThread(g_main_thread);
-        if (delivered_now) {
-            /* If the main thread was in the middle of exception dispatch (e.g. one of our emulated instructions), Windows
-             * resumes it from the context it saved earlier and the new one is lost. The entry stub sets g_isr_started; if
-             * that doesn't happen shortly, the tick never reached the game: forget it so later ticks aren't blocked. */
-            LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
-            do { if (g_isr_started) break; YieldProcessor(); QueryPerformanceCounter(&t1); } while (t1.QuadPart - t0.QuadPart < f.QuadPart / 200);
-            if (!g_isr_started) { g_isr_active = 0; g_ticks_delivered--; g_ticks_lost++; }
-        }
+        if (g_pend_tick) g_ticks_skipped++;                                      /* the previous tick was never taken: coalesce, like a masked PIC */
+        g_pend_tick = 1;
     }
+    return 0;
 }
 
 static void start_timer(void)
@@ -518,6 +604,18 @@ static void start_timer(void)
     g_isr_entry = page + 32;                                             /* mov byte [g_isr_started],1 ; jmp [g_isr_handler] (neither changes flags) */
     g_isr_entry[0] = 0xC6; g_isr_entry[1] = 0x05; *(uint32_t *)(g_isr_entry + 2) = (uint32_t)(uintptr_t)&g_isr_started; g_isr_entry[6] = 1;
     g_isr_entry[7] = 0xFF; g_isr_entry[8] = 0x25; *(uint32_t *)(g_isr_entry + 9) = (uint32_t)(uintptr_t)&g_isr_handler;
+    {   /* mouse callback stub */
+        uint8_t *s = g_cb_entry = page + 64; int n = 0;
+        s[n++] = 0xC6; s[n++] = 0x05; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_started; n += 4; s[n++] = 1;
+        s[n++] = 0x60;                                                                   /* pushad */
+        s[n++] = 0xA1; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_cb_ax; n += 4;   /* mov eax,[..] */
+        s[n++] = 0x8B; s[n++] = 0x1D; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_cb_bx; n += 4;
+        s[n++] = 0x8B; s[n++] = 0x0D; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_cb_cx; n += 4;
+        s[n++] = 0x8B; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_cb_dx; n += 4;
+        s[n++] = 0x0E;                                                                   /* push cs (the callback ends in RETF) */
+        s[n++] = 0xFF; s[n++] = 0x15; *(uint32_t *)(s + n) = (uint32_t)(uintptr_t)&g_isr_handler; n += 4;
+        s[n++] = 0x61; s[n++] = 0xCF;                                                    /* popad ; iretd -> HLT trampoline */
+    }
     for (int i = 0; i < 256; i++) g_vec[i] = (uint32_t)(uintptr_t)g_iret_stub;
     if (getenv("STTNG_HOST_NOTIMER")) { LOG("timer thread disabled (STTNG_HOST_NOTIMER)\n"); return; }
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -556,9 +654,21 @@ static int dos_int(uint8_t n, CONTEXT *c)
         case 0x4C: LOG("program exit, code %lu\n", c->Eax & 0xFF); ExitProcess(c->Eax & 0xFF);
         default: return dos21(c);
         }
+    } else if (n == 0x2A) {                                              /* (was INT 29h) print the character in AL */
+        static char line[256]; static int len;
+        char ch = (char)(c->Eax & 0xFF);
+        if (ch == '\n' || len == (int)sizeof line - 1) { line[len] = 0; LOG("  console: %s\n", line); len = 0; } else if (ch != '\r') line[len++] = ch;
+        return 1;
     } else if (n == 0x33) {                                              /* mouse driver */
         if (ax == 0x0000) { SET_AX(c, 0xFFFF); c->Ebx = (c->Ebx & ~0xFFFFu) | 2; return 1; }   /* installed, 2 buttons */
-        return 1;                                                        /* everything else: accept, no effect yet */
+        if (ax == 0x0003) { c->Ebx = g_mb; c->Ecx = g_mx; c->Edx = g_my; return 1; }          /* position and buttons */
+        if (ax == 0x0005 || ax == 0x0006) {                                                   /* button press / release data */
+            int bt = c->Ebx & 1, k = ax == 0x0006; SET_AX(c, g_mb);
+            c->Ebx = g_mcount[k][bt]; g_mcount[k][bt] = 0; c->Ecx = g_mpos[k][bt][0]; c->Edx = g_mpos[k][bt][1]; return 1; }
+        if (ax == 0x0004) { g_mx = c->Ecx & 0xFFFF; g_my = c->Edx & 0xFFFF; return 1; }       /* set position */
+        if (ax == 0x000C) { g_mcb = c->Edx; g_mcb_mask = c->Ecx & 0xFFFF; return 1; }         /* user callback + mask */
+        if (ax == 0x000B) { c->Ecx = 0; c->Edx = 0; return 1; }                               /* motion counters */
+        return 1;                                                        /* everything else: accept, no effect */
     } else if (n == 0x10) {                                              /* video BIOS, called from protected mode */
         if (ah == 0x4F) {
             unsigned fn = ax & 0xFF;
@@ -621,7 +731,7 @@ static int dos_int(uint8_t n, CONTEXT *c)
     return 0;
 }
 
-static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
+static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
 {
     CONTEXT *c = ep->ContextRecord;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -642,8 +752,11 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         c->EFlags |= 0x100; g_watch_rearm = 1;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_ILLEGAL_INSTRUCTION)
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_ILLEGAL_INSTRUCTION) {
+        uint32_t qo; const char *qr = region_of(c->Eip, &qo);
+        LOG("unexpected exception %08lX at %s+0x%x (0x%08lx) ESP=%08lx isr_active=%ld\n", code, qr, qo, c->Eip, c->Esp, (long)g_isr_active);
         return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (c->Eip == (uint32_t)(uintptr_t)g_isr_tramp) {     /* the game's INT 08h handler has returned (its IRETD landed on our HLT) */
         memcpy(g_vseg, g_isr_vseg, sizeof g_vseg);        /* the handler's own ES/DS loads must not leak into the interrupted code */
         c->Eip = g_isr_ret; g_isr_active = 0;
@@ -663,6 +776,12 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         uint8_t n = ip[k + 1];
         static uint32_t last_ip, same;
         same = (c->Eip == last_ip) ? same + 1 : 0; last_ip = c->Eip;
+        if (getenv("STTNG_HOST_INTLOG")) {      /* every INT, via WriteFile so it survives a fast-fail crash */
+            static HANDLE ih; char b[160]; DWORD w;
+            if (!ih) ih = CreateFileA("host.int.log", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+            int bn = snprintf(b, sizeof b, "INT %02X %s+%x AX=%04lX BX=%08lX CX=%08lX DX=%08lX SI=%08lX DI=%08lX\n", n, reg, off, c->Eax & 0xFFFF, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi);
+            WriteFile(ih, b, bn, &w, NULL);
+        }
         if (same == 3) LOG("  (same INT site repeating...)\n");
         if (same < 3 && g_traps++ < 600)
             LOG("INT %02Xh at %s+0x%x  AX=%04lX BX=%08lX CX=%08lX DX=%08lX\n", n, reg, off, c->Eax & 0xFFFF, c->Ebx, c->Ecx, c->Edx);
@@ -697,16 +816,22 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         }
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
-        ep->ExceptionRecord->ExceptionInformation[1] < 0x10000 && g_vseg[0]) {
+        ep->ExceptionRecord->ExceptionInformation[1] < 0x10000) {
         /* ES:[reg...] through an invented ES selector (a DPMI 0100 DOS-memory block): there is nothing to patch, so run the
          * common load/store forms here with the block's base added. */
         int j = 0, es = 0, w16 = 0;
         while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0x26) { if (ip[j] == 0x26) es = 1; if (ip[j] == 0x66) w16 = 1; j++; }
-        if (es) {
+        /* The same emulation covers register-addressed accesses to the BIOS data area (0x400-0x4FF), e.g. the keyboard handler
+         * storing into the key ring: base is then the host's BDA copy. */
+        uintptr_t fa = ep->ExceptionRecord->ExceptionInformation[1];
+        uint32_t ebase = (es && g_vseg[0]) ? g_vseg[0] : 0;
+        int bda = !ebase && fa >= 0x400 && fa < 0x500;
+        if (bda) ebase = (uint32_t)(uintptr_t)g_bda - 0x400;
+        if (ebase) {
             uint8_t o = ip[j]; int two = (o == 0x0F), o2 = two ? ip[j + 1] : 0; const uint8_t *m = ip + j + 1 + two; uint32_t ea;
             int n = modrm_ea(m, c, &ea), rg = (m[0] >> 3) & 7, done = 0, ilen = 0;
             if (n > 0) {
-                uint8_t *p = (uint8_t *)(uintptr_t)(ea + g_vseg[0]);
+                uint8_t *p = (uint8_t *)(uintptr_t)(ea + ebase);
                 DWORD *r32 = reg32(c, rg);
                 uint8_t *r8 = rg < 4 ? (uint8_t *)reg32(c, rg) : (uint8_t *)reg32(c, rg - 4) + 1;
                 ilen = j + 1 + two + n;
@@ -815,6 +940,34 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
+{
+    CONTEXT *c = ep->ContextRecord;
+    static struct { DWORD code, eip, esp, fl, exaddr, nest; } ring[32]; static unsigned rn; static volatile LONG depth;
+    { unsigned i = rn++ & 31; ring[i].code = ep->ExceptionRecord->ExceptionCode; ring[i].eip = c->Eip; ring[i].esp = c->Esp; ring[i].fl = c->EFlags;
+      ring[i].exaddr = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress; ring[i].nest = depth; }
+    if (ep->ExceptionRecord->ExceptionCode == 0xC0000029) {
+        for (unsigned k = 0; k < 32; k++) { unsigned i = (rn + k) & 31; LOG("  exc[%u] code=%08lx eip=%08lx esp=%08lx fl=%08lx addr=%08lx depth=%lu\n", k, ring[i].code, ring[i].eip, ring[i].esp, ring[i].fl, ring[i].exaddr, ring[i].nest); }
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && !g_watch_rearm) {
+        if (g_step_req || (c->EFlags & 0x100)) { c->EFlags &= ~0x100u; g_step_req = 0; deliver_pending(c); return EXCEPTION_CONTINUE_EXECUTION; }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    LONG r = veh_inner(ep);
+    if (r == EXCEPTION_CONTINUE_EXECUTION) {
+        if (g_step_req && (c->EFlags & 0x100) && !g_watch_rearm) { c->EFlags &= ~0x100u; g_step_req = 0; }
+        deliver_pending(c);
+    }
+    return r;
+}
+static void bad_param(const wchar_t *e, const wchar_t *fn, const wchar_t *file, unsigned line, uintptr_t r)
+{   /* a CRT call got a bad argument: without this handler the process dies silently with 0xC0000409 */
+    (void)r; char buf[400];
+    int n = snprintf(buf, sizeof buf, "CRT invalid parameter: expr=%ls func=%ls file=%ls line=%u\n", e ? e : L"?", fn ? fn : L"?", file ? file : L"?", line);
+    DWORD w; WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, n, &w, NULL);
+    if (g_log) { fputs(buf, g_log); fflush(g_log); }
+    ExitProcess(99);
+}
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: %s STTNG.OVL [data-base: lz|0]\n", argv[0]); return 1; }
@@ -840,6 +993,7 @@ int main(int argc, char **argv)
         }
     }
     g_log = fopen("host.log", "w");
+    _set_invalid_parameter_handler(bad_param);
     if (!VirtualAlloc((void *)POOL_BASE, POOL_END - POOL_BASE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
         !VirtualAlloc((void *)VIDEO_BASE, VIDEO_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) { LOG("cannot map the DOS pool / video window\n"); return 4; }
     {   /* The host runs the game from its own copy of the INI: no sound driver (HMI's .386 drivers can't run in a Windows
@@ -870,6 +1024,14 @@ int main(int argc, char **argv)
     g_dbase = (argc > 2 && argv[2][0] == '0') ? 0 : (uint32_t)g_img.mz_off;
     if (load_objects()) return 2;
     if (apply_fixups()) return 3;
+    {   /* INT 29h (DOS fast console output) is the Windows fast-fail instruction and kills the process, so move the game's
+         * two uses to INT 2Ah, which the VEH then prints. */
+        static const uint32_t sites[] = { 0xb29bc, 0xb7633 };
+        for (unsigned i = 0; i < sizeof sites / sizeof *sites; i++) {
+            uint8_t *p = (uint8_t *)(uintptr_t)(g_obj[0].base + sites[i]);
+            if (p[0] == 0xCD && p[1] == 0x29) p[1] = 0x2A; else LOG("warning: expected INT 29h at obj1+0x%x\n", sites[i]);
+        }
+    }
     g_code_snap = malloc(g_obj[0].vsize);
     if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);
     if (getenv("STTNG_HOST_DUMP")) {            /* write the relocated objects for offline analysis, then stop */

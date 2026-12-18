@@ -206,3 +206,24 @@ needs interpolation between game frames (next), since the game redraws at its ow
 1. Keyboard (INT 09h / port 60h) and mouse (INT 33h) so the game can be driven past the intro.
 2. Frame interpolation / smooth presentation; widescreen side panels.
 3. Sound and movies.
+
+## Milestone 7 result: keyboard and mouse, stable interrupt delivery
+
+- **Interrupts are no longer injected from another thread.** Setting a thread's context while it is inside a trap (INT, IN/OUT,
+  a fault) makes Windows mix the new context with the old exception and eventually fast-fail the process (0xC0000409 or
+  0xC0000029 about 20 s into the game). The timer thread now only marks ticks/keys/mouse events pending; they are delivered
+  from inside the vectored exception handler, where the context is valid. If the game has not trapped for 1 ms the timer thread
+  sets the trap flag, the next instruction raises a single-step exception and the handler delivers. Stable for 60 s+ (3600 ticks).
+- **Keyboard:** window key messages become scancodes (E0 prefix for extended keys), delivered to the game's own INT 09h handler;
+  port 60h returns the current scancode.
+- **Mouse:** INT 33h AX=0/3/4/5/6/0Bh/0Ch implemented; the game's user callback (mask 1F) is called through a register-setting
+  stub; coordinates are 8 units per pixel as the game expects. Verified: a scripted click on VIEWSCREEN moves the cursor and
+  changes the bridge panel.
+- **INT 29h** (DOS fast console output) is the Windows fast-fail instruction; the game's two uses are patched to INT 2Ah.
+- Register-based accesses to the BIOS data area (the key ring) are emulated like the ES case.
+- **Headless testing:** `STTNG_HOST_HEADLESS=1` (hidden window), `STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..."`
+  (scripted input), `STTNG_HOST_SHOT=<prefix>` (frames as BMP), `STTNG_HOST_INTLOG=1` (every INT, crash-proof).
+
+### Next
+1. Playability pass: sound is off, movies (`PLAYER.OVL`) untested, save/load, window scaling/aspect.
+2. Interpolated presentation / widescreen side panels.
