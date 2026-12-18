@@ -26,3 +26,5 @@ dosbox/mapper.map
 # native host build output
 /host/*.exe
 host.log
+
+host/sttng-host.ini

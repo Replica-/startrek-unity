@@ -365,6 +365,7 @@ static struct Voice {
     int toggle, starved;
     volatile uint32_t done;                                     /* bytes of earlier buffers played since StartSample (GetPosition) */
     int bits8;                                                  /* 8-bit unsigned PCM (the movies) instead of 16-bit signed */
+    uint32_t lastpos;                                           /* last GetPosition answer (kept monotonic) */
 } g_voice[SND_VOICES];
 static volatile uint32_t g_sq[64][2]; static volatile unsigned g_sq_head, g_sq_tail;      /* pending (slot, source) callbacks */
 static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
@@ -375,8 +376,35 @@ static volatile LONG g_trace_left;                               /* STTNG_HOST_T
 static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if (((t + 1) & 63) != g_sq_head) { g_sq[t][0] = slot; g_sq[t][1] = src; g_sq_tail = (t + 1) & 63; } }
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
+/* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
+static struct { int fullscreen, aspect, smooth, volume, mute, intro; } g_opt = { 0, 1, 1, 100, 0, 1 };   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
+static char g_ini[MAX_PATH];
+static void opt_load(void)
+{
+    GetModuleFileNameA(NULL, g_ini, sizeof g_ini); char *sl = strrchr(g_ini, '\\'); if (sl) sl[1] = 0; else g_ini[0] = 0;
+    strncat(g_ini, "sttng-host.ini", sizeof g_ini - strlen(g_ini) - 1);
+    g_opt.fullscreen = GetPrivateProfileIntA("video", "fullscreen", g_opt.fullscreen, g_ini);
+    g_opt.aspect = GetPrivateProfileIntA("video", "aspect", g_opt.aspect, g_ini);
+    g_opt.smooth = GetPrivateProfileIntA("video", "smooth", g_opt.smooth, g_ini);
+    g_opt.volume = GetPrivateProfileIntA("audio", "volume", g_opt.volume, g_ini);
+    g_opt.mute = GetPrivateProfileIntA("audio", "mute", g_opt.mute, g_ini);
+    g_opt.intro = GetPrivateProfileIntA("game", "intro_movies", g_opt.intro, g_ini);
+    if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
+    if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
+}
+static void opt_save(void)
+{
+    char v[16];
+#define OPT_W(sec, key, val) (snprintf(v, sizeof v, "%d", (val)), WritePrivateProfileStringA(sec, key, v, g_ini))
+    OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
+    OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
+#undef OPT_W
+}
+static volatile uint32_t g_mixed_frames;                        /* 44.1 kHz frames mixed so far (ahead of what is audible) */
+static HWAVEOUT g_wo;
 static void snd_mix(int16_t *out, int frames)
 {
+    g_mixed_frames += frames;
     for (int f = 0; f < frames; f++) {
         int acc = 0;
         for (int v = 0; v < SND_VOICES; v++) {
@@ -390,13 +418,23 @@ static void snd_mix(int16_t *out, int frames)
                 else { s->active = 0; continue; }
             }
             int32_t a, b; uint32_t fr = (uint32_t)(s->pos & 0xFFFF);
-            if (s->bits8) { const uint8_t *d8 = (const uint8_t *)s->data; a = ((int32_t)d8[ip] - 128) << 8; b = ip + 1 < n ? ((int32_t)d8[ip + 1] - 128) << 8 : a; }
+            if (s->bits8) {
+                /* 8-bit movie sound: [1 2 1]/4 smoothing stands in for the Sound Blaster's output filter; without it the
+                 * alternating 0x7f/0x81 "silence" in the movies is an audible 11 kHz whine */
+                const uint8_t *d8 = (const uint8_t *)s->data;
+                #define S8(i) ((int32_t)d8[(i) < n ? (i) : n - 1] - 128)
+                uint32_t im = ip ? ip - 1 : 0;
+                a = (S8(im) + 2 * S8(ip) + S8(ip + 1)) << 6;
+                b = (S8(ip) + 2 * S8(ip + 1) + S8(ip + 2)) << 6;
+                #undef S8
+            }
             else { a = s->data[ip]; b = ip + 1 < n ? s->data[ip + 1] : a; }
             int32_t smp = a + (int32_t)(((int64_t)(b - a) * fr) >> 16);
             acc += (int)((int64_t)smp * s->vol >> 15);
             uint64_t np = s->pos + (0x10000ull / 2);          /* 22050 -> 44100: half a source sample per output frame */
             s->pos = np;
         }
+        acc = g_opt.mute ? 0 : acc * g_opt.volume / 100;
         if (acc > 32767) acc = 32767; else if (acc < -32768) acc = -32768;
         out[2 * f] = out[2 * f + 1] = (int16_t)acc;
     }
@@ -409,8 +447,10 @@ static DWORD WINAPI snd_thread(LPVOID unused)
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
     const char *wavpath = getenv("STTNG_HOST_WAV"); FILE *wav = wavpath ? fopen(wavpath, "wb") : NULL; uint32_t wavbytes = 0;
     if (wav) { uint8_t h[44] = { 'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,0x44,0xAC,0,0,0x10,0xB1,2,0,4,0,16,0,'d','a','t','a' }; fwrite(h, 1, 44, wav); }
-    MMRESULT mr = waveOutOpen(&wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+    /* STTNG_HOST_MUTE=1: no audio device (tests); the voices still advance in real time and STTNG_HOST_WAV still records */
+    MMRESULT mr = getenv("STTNG_HOST_MUTE") ? MMSYSERR_NODRIVER : waveOutOpen(&wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
     if (mr != MMSYSERR_NOERROR) { LOG("sound: no audio device (waveOutOpen %u)%s\n", mr, wav ? ", writing the WAV only" : ""); wo = NULL; }
+    g_wo = wo;
     memset(hdr, 0, sizeof hdr);
     for (int i = 0; wo && i < NBUF; i++) { hdr[i].lpData = (LPSTR)bufs[i]; hdr[i].dwBufferLength = FRAMES * 4; waveOutPrepareHeader(wo, &hdr[i], sizeof hdr[i]); hdr[i].dwFlags |= WHDR_DONE; }
     LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0); double owed = 0;
@@ -422,8 +462,9 @@ static DWORD WINAPI snd_thread(LPVOID unused)
             if (!did) Sleep(4);
         } else {                                          /* no device: still advance the voices in real time so the game's streaming keeps working */
             QueryPerformanceCounter(&q1); owed += (double)(q1.QuadPart - q0.QuadPart) / fq.QuadPart * 44100; q0 = q1;
-            while (owed >= FRAMES) { static int16_t tmp[FRAMES * 2]; snd_mix(tmp, FRAMES); owed -= FRAMES; if (wav) { fwrite(tmp, 4, FRAMES, wav); wavbytes += FRAMES * 4; } }
-            Sleep(5);
+            enum { SMALL = 64 };                          /* small steps: the movie clock (GetPosition) moves smoothly */
+            while (owed >= SMALL) { static int16_t tmp[SMALL * 2]; snd_mix(tmp, SMALL); owed -= SMALL; if (wav) { fwrite(tmp, 4, SMALL, wav); wavbytes += SMALL * 4; } }
+            Sleep(1);
         }
         if (wav && (wavbytes & 0xFFFF) < 4096) { long p = ftell(wav); uint32_t a = wavbytes + 36; fseek(wav, 4, SEEK_SET); fwrite(&a, 4, 1, wav); fseek(wav, 40, SEEK_SET); fwrite(&wavbytes, 4, 1, wav); fseek(wav, p, SEEK_SET); fflush(wav); }
     }
@@ -437,6 +478,8 @@ static DWORD WINAPI snd_thread(LPVOID unused)
 #define FB_SIZE (1024 * 1024)
 static uint8_t g_fb[FB_SIZE];
 static volatile unsigned g_bank;
+static volatile LONG64 g_bank_time;                    /* QPC time of the last bank switch */
+static volatile LONG g_bank_seq;                       /* odd while a bank switch is copying (the presenter retries its snapshot) */
 static uint8_t g_pal[256][3];                          /* 6-bit VGA DAC values */
 static unsigned g_pal_idx, g_pal_sub;
 static volatile int g_disp_started;
@@ -445,9 +488,12 @@ static volatile unsigned g_frames_shown;
 static void disp_bank(unsigned nb)
 {
     if (nb > 15) nb = 15;
+    InterlockedIncrement(&g_bank_seq);
     memcpy(g_fb + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);
     memcpy((void *)(uintptr_t)VIDEO_BASE, g_fb + nb * 0x10000, 0x10000);
     g_bank = nb;
+    { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_bank_time = q.QuadPart; }
+    InterlockedIncrement(&g_bank_seq);
 }
 static void disp_pal_write(unsigned port, uint32_t v)
 {
@@ -489,8 +535,105 @@ static void input_script(void)
         LOG("script input: %c at %ums\n", kind, ms);
     }
 }
+/* Where the 640x480 picture goes in the client area, for the chosen aspect mode. */
+static RECT disp_dest(HWND h)
+{
+    RECT cr; GetClientRect(h, &cr); int cw = cr.right, ch = cr.bottom, w = cw, hh = ch;
+    if (g_opt.aspect == 1) { if (cw * 3 > ch * 4) w = ch * 4 / 3; else hh = cw * 3 / 4; }
+    else if (g_opt.aspect == 2) { int k = cw / 640 < ch / 480 ? cw / 640 : ch / 480; if (k < 1) k = 1; w = 640 * k; hh = 480 * k;
+        if (w > cw || hh > ch) { if (cw * 3 > ch * 4) { w = ch * 4 / 3; hh = ch; } else { w = cw; hh = cw * 3 / 4; } } }
+    RECT r = { (cw - w) / 2, (ch - hh) / 2, (cw - w) / 2 + w, (ch - hh) / 2 + hh }; return r;
+}
+static volatile LONG g_disp_dirty = 1;                  /* client area must be cleared (borders) before the next frame */
+static void disp_apply_fullscreen(HWND h)
+{
+    static WINDOWPLACEMENT wp = { sizeof wp }; static int is_fs;
+    if (g_opt.fullscreen && !is_fs) {
+        MONITORINFO mi = { sizeof mi }; GetWindowPlacement(h, &wp);
+        if (GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            SetWindowLongA(h, GWL_STYLE, (GetWindowLongA(h, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+            SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            is_fs = 1;
+        }
+    } else if (!g_opt.fullscreen && is_fs) {
+        SetWindowLongA(h, GWL_STYLE, (GetWindowLongA(h, GWL_STYLE) & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(h, &wp);
+        SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        is_fs = 0;
+    }
+    g_disp_dirty = 1;
+}
+static void disp_window_scale(HWND h, int k)
+{
+    if (g_opt.fullscreen) { g_opt.fullscreen = 0; disp_apply_fullscreen(h); }
+    ShowWindow(h, SW_RESTORE);
+    RECT r = { 0, 0, 640 * k, 480 * k }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    SetWindowPos(h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+    g_disp_dirty = 1;
+}
+enum { MI_FULL = 1, MI_ASP0, MI_ASP1, MI_ASP2, MI_SMOOTH, MI_WIN1, MI_WIN2, MI_WIN3, MI_VOL100, MI_VOL75, MI_VOL50, MI_VOL25, MI_MUTE, MI_INTRO, MI_QUIT };
+static void disp_menu(HWND h)
+{
+    if (g_mb) input_mouse(g_mx / 8, g_my / 8, 0);       /* release held buttons: the game must not see a drag */
+    HMENU vid = CreatePopupMenu(), aud = CreatePopupMenu(), game = CreatePopupMenu(), m = CreatePopupMenu();
+    UINT ck = MF_STRING | MF_CHECKED, un = MF_STRING;
+    AppendMenuA(vid, g_opt.fullscreen ? ck : un, MI_FULL, "&Fullscreen\tAlt+Enter");
+    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(vid, g_opt.aspect == 1 ? ck : un, MI_ASP1, "Keep &4:3 shape");
+    AppendMenuA(vid, g_opt.aspect == 2 ? ck : un, MI_ASP2, "&Whole-number scaling (sharpest)");
+    AppendMenuA(vid, g_opt.aspect == 0 ? ck : un, MI_ASP0, "&Stretch to window");
+    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(vid, g_opt.smooth ? ck : un, MI_SMOOTH, "S&mooth scaling");
+    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(vid, un, MI_WIN1, "Window 640 x 480 (&1x)");
+    AppendMenuA(vid, un, MI_WIN2, "Window 1280 x 960 (&2x)");
+    AppendMenuA(vid, un, MI_WIN3, "Window 1920 x 1440 (&3x)");
+    AppendMenuA(aud, g_opt.volume == 100 ? ck : un, MI_VOL100, "Volume 100%");
+    AppendMenuA(aud, g_opt.volume == 75 ? ck : un, MI_VOL75, "Volume 75%");
+    AppendMenuA(aud, g_opt.volume == 50 ? ck : un, MI_VOL50, "Volume 50%");
+    AppendMenuA(aud, g_opt.volume == 25 ? ck : un, MI_VOL25, "Volume 25%");
+    AppendMenuA(aud, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(aud, g_opt.mute ? ck : un, MI_MUTE, "&Mute\tCtrl+M");
+    AppendMenuA(game, g_opt.intro ? ck : un, MI_INTRO, "&Intro movies at start-up (next start)");
+    AppendMenuA(m, MF_POPUP, (UINT_PTR)vid, "&Video");
+    AppendMenuA(m, MF_POPUP, (UINT_PTR)aud, "&Audio");
+    AppendMenuA(m, MF_POPUP, (UINT_PTR)game, "&Game");
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, un, MI_QUIT, "&Quit");
+    POINT pt; RECT dr = disp_dest(h); pt.x = dr.left + 16; pt.y = dr.top + 16; ClientToScreen(h, &pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, h, NULL);
+    DestroyMenu(m);                                      /* destroys the submenus too */
+    switch (cmd) {
+    case MI_FULL: g_opt.fullscreen ^= 1; disp_apply_fullscreen(h); break;
+    case MI_ASP0: g_opt.aspect = 0; break;
+    case MI_ASP1: g_opt.aspect = 1; break;
+    case MI_ASP2: g_opt.aspect = 2; break;
+    case MI_SMOOTH: g_opt.smooth ^= 1; break;
+    case MI_WIN1: disp_window_scale(h, 1); break;
+    case MI_WIN2: disp_window_scale(h, 2); break;
+    case MI_WIN3: disp_window_scale(h, 3); break;
+    case MI_VOL100: g_opt.volume = 100; break;
+    case MI_VOL75: g_opt.volume = 75; break;
+    case MI_VOL50: g_opt.volume = 50; break;
+    case MI_VOL25: g_opt.volume = 25; break;
+    case MI_MUTE: g_opt.mute ^= 1; break;
+    case MI_INTRO: g_opt.intro ^= 1; break;
+    case MI_QUIT: LOG("quit from the menu\n"); ExitProcess(0);
+    default: return;
+    }
+    g_disp_dirty = 1; opt_save();
+}
 static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_SIZE) g_disp_dirty = 1;
+    if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }   /* the game draws its own pointer */
+    if ((m == WM_SYSKEYDOWN || m == WM_KEYDOWN) && !(l & 0x40000000)) {   /* host keys: never passed to the game */
+        if (w == VK_F10) { disp_menu(h); return 0; }
+        if (w == VK_RETURN && (l & 0x20000000)) { g_opt.fullscreen ^= 1; disp_apply_fullscreen(h); opt_save(); return 0; }
+        if (w == 'M' && (GetKeyState(VK_CONTROL) & 0x8000)) { g_opt.mute ^= 1; opt_save(); return 0; }
+    }
+    if ((m == WM_SYSKEYUP || m == WM_KEYUP) && (w == VK_F10 || (w == VK_RETURN && (l & 0x20000000)))) return 0;
     if (m == WM_CLOSE || m == WM_DESTROY) { LOG("window closed\n"); ExitProcess(0); }
     if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
         unsigned sc = (l >> 16) & 0xFF, up = (m == WM_KEYUP || m == WM_SYSKEYUP);
@@ -501,8 +644,8 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;                                                       /* swallow, incl. Alt (no menu activation) */
     }
     if (m == WM_MOUSEMOVE || (m >= WM_LBUTTONDOWN && m <= WM_RBUTTONUP)) {
-        RECT cr; GetClientRect(h, &cr);
-        int px = (int)(short)LOWORD(l) * 640 / (cr.right ? cr.right : 1), py = (int)(short)HIWORD(l) * 480 / (cr.bottom ? cr.bottom : 1);
+        RECT dr = disp_dest(h); int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
+        int px = ((int)(short)LOWORD(l) - dr.left) * 640 / (dw ? dw : 1), py = ((int)(short)HIWORD(l) - dr.top) * 480 / (dh ? dh : 1);
         uint32_t b = g_mb;
         if (m == WM_LBUTTONDOWN) b |= 1; else if (m == WM_LBUTTONUP) b &= ~1u; else if (m == WM_RBUTTONDOWN) b |= 2; else if (m == WM_RBUTTONUP) b &= ~2u;
         input_mouse(px, py, b);
@@ -513,14 +656,15 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 static DWORD WINAPI disp_thread(LPVOID unused)
 {
     (void)unused;
-    WNDCLASSA wc = {0}; wc.lpfnWndProc = disp_wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "sttng_host"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    WNDCLASSA wc = {0}; wc.lpfnWndProc = disp_wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "sttng_host"; wc.hCursor = NULL; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassA(&wc);
     RECT r = {0, 0, 1280, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     int headless = getenv("STTNG_HOST_HEADLESS") != NULL;           /* testing: window is never shown, frames can still be captured */
-    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
+    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)   [F10: options]", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     LOG("display window %p (error %lu, %s)\n", (void *)hw, hw ? 0UL : GetLastError(), headless ? "hidden" : "visible");
     if (!hw) return 1;
+    if (g_opt.fullscreen && !headless) disp_apply_fullscreen(hw);
     static uint32_t px[640 * 480]; static uint8_t snap[FB_SIZE];
     BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 640; bi.bmiHeader.biHeight = -480;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
@@ -530,9 +674,23 @@ static DWORD WINAPI disp_thread(LPVOID unused)
         input_script();
         const VMODE *vm = find_mode(g_cur_mode);
         if (vm) {
-            unsigned bank = g_bank;
-            memcpy(snap, g_fb, sizeof snap);
-            memcpy(snap + bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);      /* the live window is the current bank */
+            /* The game switches banks all the time (the mouse cursor, movie frames): a snapshot taken across a switch would paste
+             * one bank's window over another's. Retry until no switch happened during the copy. */
+            /* A movie frame or a screen update is written bank after bank: wait (up to 12 ms) until the game has not switched
+             * banks for 2 ms, so the picture shown is a finished one rather than half old, half new. */
+            { LARGE_INTEGER fq, q0, q; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0);
+              for (;;) { QueryPerformanceCounter(&q);
+                  if (q.QuadPart - g_bank_time > fq.QuadPart / 500 || q.QuadPart - q0.QuadPart > fq.QuadPart * 12 / 1000) break;
+                  Sleep(0); } }
+            for (int tries = 0; tries < 20; tries++) {
+                LONG s0 = g_bank_seq; MemoryBarrier();
+                if (s0 & 1) { YieldProcessor(); continue; }
+                unsigned bank = g_bank;
+                memcpy(snap, g_fb, sizeof snap);
+                memcpy(snap + bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);  /* the live window is the current bank */
+                MemoryBarrier();
+                if (g_bank_seq == s0) break;
+            }
             if (vm->bpp == 8) {
                 for (int i = 0; i < 640 * 480; i++) { const uint8_t *p = g_pal[snap[i]]; px[i] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
             } else {
@@ -540,10 +698,17 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 for (int i = 0; i < 640 * 480; i++) { unsigned v = s[i]; unsigned rr = (v >> 11) & 31, gg = (v >> 5) & 63, bb = v & 31;
                     px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
             }
-            RECT cr; GetClientRect(hw, &cr);
-            SetStretchBltMode(dc, COLORONCOLOR);
-            StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
+            RECT cr, dr = disp_dest(hw); GetClientRect(hw, &cr);
+            if (InterlockedExchange(&g_disp_dirty, 0)) FillRect(dc, &cr, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
+            int sharp = !g_opt.smooth || (dw % 640 == 0 && dh % 480 == 0 && dw / 640 == dh / 480);   /* exact multiples need no filtering */
+            SetStretchBltMode(dc, sharp ? COLORONCOLOR : HALFTONE); if (!sharp) SetBrushOrgEx(dc, 0, 0, NULL);
+            StretchDIBits(dc, dr.left, dr.top, dw, dh, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
             g_frames_shown++;
+            if (getenv("STTNG_HOST_PRESENTSTATS")) {             /* testing: log the time of every present whose picture changed */
+                static uint32_t lasth; uint32_t h = 2166136261u; for (int i = 0; i < 640 * 480; i += 7) h = (h ^ px[i]) * 16777619u;
+                if (h != lasth) { lasth = h; LOG("present changed t=%lu mode %x\n", GetTickCount(), g_cur_mode); }
+            }
             const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
             if (shot && (g_frames_shown % 120 == 0 && g_frames_shown <= 120 * 60)) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
@@ -966,14 +1131,20 @@ static int hmi_call(CONTEXT *c)
         const uint8_t *st = (const uint8_t *)(uintptr_t)a[2];
         uint32_t data = *(const uint32_t *)st, len = *(const uint32_t *)(st + 8), vol = *(const uint32_t *)(st + 0x14), cb = *(const uint32_t *)(st + 0x1c);
         int slot = -1; for (int i = 0; i < SND_VOICES; i++) if (!g_voice[i].active) { slot = i; break; }
-        static int nl; if (nl++ < 40) LOG("  StartSample: data %08x len %u vol %x cb %08x flags %x -> slot %d\n", data, len, vol, cb, *(const uint32_t *)(st + 0x28), slot);
+        static int nl; nl++;
+        {   static uint32_t seenf[32]; static int nsf; uint32_t fl = *(const uint32_t *)(st + 0x28); int f = 0;
+            for (int q = 0; q < nsf; q++) if (seenf[q] == fl) f = 1;
+            if (!f && nsf < 32) { seenf[nsf++] = fl; if (nl > 40) nl = 40; }           /* always show the first sample of each flag value */ }
+        if (*(const uint32_t *)(st + 0x28) == 0x100) LOG("  movie sound starts, %u bytes per frame\n", *(const uint32_t *)(uintptr_t)(g_obj[1].base + 0x9974c));
+        if (nl <= 40) { LOG("  StartSample: data %08x len %u vol %x cb %08x flags %x -> slot %d  st:", data, len, vol, cb, *(const uint32_t *)(st + 0x28), slot);
+            for (int q = 0; q < 0x40; q += 4) LOG(" %x", *(const uint32_t *)(st + q)); LOG("\n"); }
         if (nl <= 40) { const uint8_t *dd = (const uint8_t *)(uintptr_t)data; char hx[100]; int hn = 0;
             for (int q = 0; q < 24 && len > (uint32_t)q; q++) hn += snprintf(hx + hn, sizeof hx - hn, "%02x", dd[q]);
             LOG("    data: %s  (+0x10 %08x +0x18 %08x +0x20 %08x +0x24 %08x +0x2c %08x)\n", hx, *(const uint32_t *)(st + 0x10), *(const uint32_t *)(st + 0x18),
                 *(const uint32_t *)(st + 0x20), *(const uint32_t *)(st + 0x24), *(const uint32_t *)(st + 0x2c)); }
         if (slot < 0 || len < 4) { c->Eax = slot < 0 ? 0xFFFFFFFFu : 0; return 1; }
         struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
-        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0;
+        v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0; v->lastpos = 0;
         v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4200);        /* flags: music 0x300 and effects 0x4110 are 16-bit, movies (0x100) 8-bit */
         v->active = 1;
         c->Eax = slot; return 1;
@@ -990,6 +1161,18 @@ static int hmi_call(CONTEXT *c)
     if (!strcmp(nm, "GetPosition")) { /* bytes played since StartSample: the movie player derives its frame clock from it */
         struct Voice *v = a[2] < SND_VOICES ? &g_voice[a[2]] : NULL;
         c->Eax = v && v->active ? v->done + (v->starved ? 0 : (uint32_t)((v->pos >> 16) * (v->bits8 ? 1 : 2))) : 0;
+        if (v && v->active) {
+            /* The mixer runs ahead of the speaker by the queued buffers and moves in 23 ms steps: report what has actually been
+             * heard (waveOut's play position), so the movie clock is smooth and in sync with the sound. Never go backwards. */
+            MMTIME mt; mt.wType = TIME_SAMPLES; uint32_t lag = 0;
+            if (g_wo && waveOutGetPosition(g_wo, &mt, sizeof mt) == MMSYSERR_NOERROR && mt.wType == TIME_SAMPLES) {
+                uint32_t played = mt.u.sample, mixed = g_mixed_frames;
+                if (mixed - played < 44100) lag = mixed - played;
+            }
+            uint32_t lagbytes = lag / 2 * (v->bits8 ? 1 : 2), p = c->Eax > lagbytes ? c->Eax - lagbytes : 0;
+            if (p < v->lastpos) p = v->lastpos;
+            v->lastpos = p; c->Eax = p;
+        }
         { static int fk = -1; static uint32_t fpos; if (fk < 0) { const char *e = getenv("STTNG_HOST_FAKEPOS"); fk = e ? atoi(e) : 0; }
           if (fk) c->Eax = fpos += fk; }                               /* debugging: a clock that advances per call, not in real time */
         return 1; }
@@ -1370,6 +1553,26 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     static struct { DWORD code, eip, esp, fl, exaddr, nest; } ring[32]; static unsigned rn; static volatile LONG depth;
     { unsigned i = rn++ & 31; ring[i].code = ep->ExceptionRecord->ExceptionCode; ring[i].eip = c->Eip; ring[i].esp = c->Esp; ring[i].fl = c->EFlags;
       ring[i].exaddr = (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress; ring[i].nest = depth; }
+    static int xstats = -1; if (xstats < 0) xstats = getenv("STTNG_HOST_XSTATS") != NULL;
+    if (xstats) {                                                   /* testing: once a second, the most frequent exception sites */
+        enum { XS = 4096 }; static struct { DWORD code, eip, n; } tab[XS]; static DWORD t0, total;
+        DWORD code = ep->ExceptionRecord->ExceptionCode, e = c->Eip; unsigned h = ((e * 2654435761u) ^ code) % XS;
+        for (unsigned k = 0; k < 16; k++, h = (h + 1) % XS) {
+            if (!tab[h].n) { tab[h].code = code; tab[h].eip = e; tab[h].n = 1; break; }
+            if (tab[h].code == code && tab[h].eip == e) { tab[h].n++; break; }
+        }
+        total++;
+        DWORD now = GetTickCount(); if (!t0) t0 = now;
+        if (now - t0 >= 1000) {
+            LOG("xstats: %lu exceptions in %lu ms\n", total, now - t0);
+            for (int r = 0; r < 6; r++) { unsigned best = 0; for (unsigned q = 1; q < XS; q++) if (tab[q].n > tab[best].n) best = q;
+                if (!tab[best].n) break; uint32_t o = tab[best].eip - (uint32_t)g_obj[0].base;
+                LOG("  %6lu x code %08lx eip %08lx (obj1+%x) bytes %02x %02x %02x\n", tab[best].n, tab[best].code, tab[best].eip, o,
+                    ((uint8_t *)(uintptr_t)tab[best].eip)[0], ((uint8_t *)(uintptr_t)tab[best].eip)[1], ((uint8_t *)(uintptr_t)tab[best].eip)[2]);
+                tab[best].n = 0; }
+            memset(tab, 0, sizeof tab); total = 0; t0 = now;
+        }
+    }
     if (ep->ExceptionRecord->ExceptionCode == 0xC0000029 || (c->Eip < 0x1000 && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)) {
         LOG("  jump to null: esp=%08lx stack: %08lx %08lx %08lx %08lx\n", c->Esp, ((DWORD *)(uintptr_t)c->Esp)[0], ((DWORD *)(uintptr_t)c->Esp)[1], ((DWORD *)(uintptr_t)c->Esp)[2], ((DWORD *)(uintptr_t)c->Esp)[3]);
         for (unsigned k = 0; k < 32; k++) { unsigned i = (rn + k) & 31; LOG("  exc[%u] code=%08lx eip=%08lx esp=%08lx fl=%08lx addr=%08lx depth=%lu\n", k, ring[i].code, ring[i].eip, ring[i].esp, ring[i].fl, ring[i].exaddr, ring[i].nest); }
@@ -1471,6 +1674,8 @@ int main(int argc, char **argv)
     if (g_sound) CreateThread(NULL, 0, snd_thread, NULL, 0, NULL);
     if (g_sound) for (unsigned i = 0; i < sizeof g_hmi / sizeof *g_hmi; i++) {   /* HMI library entry points -> INT 2Bh; RET */
         uint8_t *p = (uint8_t *)(uintptr_t)(g_obj[0].base + g_hmi[i].off); p[0] = 0xCD; p[1] = 0x2B; p[2] = 0xC3; }
+    opt_load();
+    LOG("options (%s): fullscreen %d aspect %d smooth %d volume %d mute %d intro %d\n", g_ini, g_opt.fullscreen, g_opt.aspect, g_opt.smooth, g_opt.volume, g_opt.mute, g_opt.intro);
     if (!getenv("STTNG_HOST_NOMOVIES")) {
         /* The movies (*.FVF) sit in the CD's root, but the game only finds files registered in its resource table, and nothing
          * registers them, so every movie fails to open. obj1+0x10f11(name) registers one file under the CD path (the game
@@ -1529,7 +1734,13 @@ int main(int argc, char **argv)
                     stub[n++] = 0x83; stub[n++] = 0xC4; stub[n++] = 0x04;
                 }
             }
-            stub[n] = 0xE9; *(int32_t *)(stub + n + 1) = (int32_t)(intro - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5;   /* jmp intro */
+            if (g_opt.intro) { stub[n] = 0xE9; *(int32_t *)(stub + n + 1) = (int32_t)(intro - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5; }   /* jmp intro */
+            else {                                                       /* intro movies switched off: run the intro's prologue, then */
+                static const uint8_t pro[] = { 0x53, 0x56, 0x57, 0x55, 0x89, 0xE5 };   /* continue after its two play calls (it also */
+                memcpy(stub + n, pro, sizeof pro); n += sizeof pro;                   /* does start-up work: skipping it exits the game) */
+                uint32_t after = intro + 0x28;
+                stub[n] = 0xE9; *(int32_t *)(stub + n + 1) = (int32_t)(after - ((uint32_t)(uintptr_t)stub + n + 5)); n += 5;
+            }
 #undef CALLFN
             *(int32_t *)(cs + 1) = (int32_t)((uint32_t)(uintptr_t)stub - ((uint32_t)(uintptr_t)cs + 5));
             LOG("movies: %d .FVF files will be registered with the game's resource table\n", cnt);

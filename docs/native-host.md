@@ -313,3 +313,21 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   `STTNG_HOST_SEGSITES=1` lists code sites that needed segment emulation.
 - The test hook (`ms:c:...`) runs the called function as an interrupt, so nothing else (timer, sound callbacks) is delivered
   until it returns: a movie started from it freezes. Use `STTNG_HOST_MOVIETEST` for movies.
+
+### Playback fixes and the options menu
+
+- Movie timing: GetPosition now reports what the sound device has actually played (`waveOutGetPosition`, never going back),
+  not what the mixer has produced. The mixer works in 23 ms blocks about 90 ms ahead, so frames used to come in uneven steps
+  (40-110 ms apart) and ahead of the sound. Measured headlessly (`STTNG_HOST_PRESENTSTATS=1` logs every changed picture): a
+  steady 60-70 ms, i.e. the movies' 15 fps. Most of the "exceptions" during a movie are the game polling this position while
+  it waits for the next frame (`STTNG_HOST_XSTATS=1` lists the busiest exception sites each second).
+- Movie sound: 8-bit samples get [1 2 1]/4 smoothing in place of the Sound Blaster's output filter; the movies' alternating
+  0x7f/0x81 "silence" otherwise plays as an 11 kHz whine.
+- Display: the presenter takes its snapshot only when no bank switch happened during the copy, and waits (up to 12 ms) for
+  2 ms without a bank switch, so it shows finished pictures instead of a mix of banks (the mouse pointer and movie frames
+  switch banks constantly).
+- `STTNG_HOST_MUTE=1` opens no audio device (tests); the voices still advance in real time and `STTNG_HOST_WAV` still records.
+- **F10** opens the host's options menu (the game's Esc stays the game's): Video (fullscreen, also Alt+Enter; keep 4:3 /
+  whole-number scaling / stretch; smooth scaling; 1x/2x/3x window), Audio (volume, mute, also Ctrl+M), Game (intro movies at
+  start-up). Saved in `host/sttng-host.ini`. With intro movies off, the intro routine still runs its start-up work after the
+  two play calls (returning from it straight away ends the game).
