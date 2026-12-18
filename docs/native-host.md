@@ -371,6 +371,6 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   a dozen times per clock tick), against perhaps 10-20 on the PCs of its day or in DOSBox. While the tactical screen is up
   (recognised by 48 pixels of its top bar, `g_tac_sig`), a switch to bank 0 (a new frame) that comes before its time slot is
   not done: the INT 10h is left to be retried a millisecond later, so clock ticks are still delivered while the frame waits.
-  COMBAT FPS in the options panel (10/15/20/30/60/MAX, default 15), `[game] combat_fps` in the ini.
+  COMBAT FPS in the options panel (10/15/20/30/60/MAX, default 20), `[game] combat_fps` in the ini.
 - Test helpers: `STTNG_HOST_PORTLOG` (port reads), `STTNG_HOST_FRAMELOG` (game clock at each frame start),
   `STTNG_HOST_THROTTLE=<ms>` (slow the game's drawing after 32 s); saved shots log the game clock.

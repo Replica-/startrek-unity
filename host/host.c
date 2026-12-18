@@ -380,7 +380,7 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 15 };
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat; } g_opt = { 0, 1, 1, 100, 0, 1, 20 };
 /* Combat frame cap (frames per second, 0 = none): tactical turns and spins its ships a fixed step per frame it draws. On the
  * PCs of its day (or DOSBox) that was perhaps 10-20 frames a second; natively it draws hundreds, and everything spins. While
  * the tactical screen is up the host holds each new frame (the game redraws banks 0-3 in turn) back to its time slot. */
@@ -399,7 +399,7 @@ static void opt_load(void)
     g_opt.mute = GetPrivateProfileIntA("audio", "mute", g_opt.mute, g_ini);
     g_opt.intro = GetPrivateProfileIntA("game", "intro_movies", g_opt.intro, g_ini);
     g_opt.combat = GetPrivateProfileIntA("game", "combat_fps", g_opt.combat, g_ini);
-    if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 15;
+    if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 20;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
 }
