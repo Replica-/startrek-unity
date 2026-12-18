@@ -366,6 +366,7 @@ static struct Voice {
     int toggle, starved;
     volatile uint32_t done;                                     /* bytes of earlier buffers played since StartSample (GetPosition) */
     int bits8;                                                  /* 8-bit unsigned PCM (the movies) instead of 16-bit signed */
+    int stereo;                                                 /* 16-bit interleaved left/right (sound effects such as doors) */
     uint32_t lastpos;                                           /* last GetPosition answer (kept monotonic) */
     int early;                                                  /* movie stream: refill callback already asked for this buffer */
 } g_voice[SND_VOICES];
@@ -383,8 +384,10 @@ static struct { int fullscreen, aspect, smooth, volume, mute, intro; } g_opt = {
 static char g_ini[MAX_PATH];
 static void opt_load(void)
 {
-    GetModuleFileNameA(NULL, g_ini, sizeof g_ini); char *sl = strrchr(g_ini, '\\'); if (sl) sl[1] = 0; else g_ini[0] = 0;
-    strncat(g_ini, "sttng-host.ini", sizeof g_ini - strlen(g_ini) - 1);
+    GetModuleFileNameA(NULL, g_ini, sizeof g_ini);           /* <exe name>.ini next to the exe (a test build gets its own) */
+    char *dot = strrchr(g_ini, '.'), *sl = strrchr(g_ini, '\\');
+    if (dot && (!sl || dot > sl)) *dot = 0;
+    strncat(g_ini, ".ini", sizeof g_ini - strlen(g_ini) - 1);
     g_opt.fullscreen = GetPrivateProfileIntA("video", "fullscreen", g_opt.fullscreen, g_ini);
     g_opt.aspect = GetPrivateProfileIntA("video", "aspect", g_opt.aspect, g_ini);
     g_opt.smooth = GetPrivateProfileIntA("video", "smooth", g_opt.smooth, g_ini);
@@ -430,10 +433,10 @@ static void snd_mix(int16_t *out, int frames)
 {
     g_mixed_frames += frames;
     for (int f = 0; f < frames; f++) {
-        int acc = 0;
+        int acc = 0, accr = 0;                                     /* acc: left (and mono voices), accr: extra right-only part */
         for (int v = 0; v < SND_VOICES; v++) {
             struct Voice *s = &g_voice[v]; if (!s->active) continue;
-            uint32_t n = s->bits8 ? s->len : s->len / 2; uint32_t ip = (uint32_t)(s->pos >> 16);
+            uint32_t n = s->bits8 ? s->len : s->len / (s->stereo ? 4 : 2); uint32_t ip = (uint32_t)(s->pos >> 16);
             /* Movie sound comes in 2 KB pieces and the game only queues the next one from the callback: ask ~25 ms before the
              * end, or each piece ends in a gap while the game refills (an audible ~10 Hz crackle). The movie ring is much larger
              * than one piece, so the tail being played is not overwritten. */
@@ -441,7 +444,7 @@ static void snd_mix(int16_t *out, int frames)
             if (s->starved || ip >= n) {                      /* the current buffer is finished */
                 if (!s->starved) { if (s->cb && !s->early) { snd_queue(v, s->toggle); s->toggle ^= 1; } s->starved = 1; s->done += s->len; s->early = 0; }
                 if (s->nn > 0) { s->data = s->ndata[0]; s->len = s->nlen[0]; s->ndata[0] = s->ndata[1]; s->nlen[0] = s->nlen[1]; s->nn--;
-                                 s->pos = 0; s->starved = 0; s->early = 0; n = s->bits8 ? s->len : s->len / 2; ip = 0; }
+                                 s->pos = 0; s->starved = 0; s->early = 0; n = s->bits8 ? s->len : s->len / (s->stereo ? 4 : 2); ip = 0; }
                 else if (s->cb) continue;                    /* streaming voice waiting for its next buffer: silence */
                 else { s->active = 0; continue; }
             }
@@ -456,15 +459,25 @@ static void snd_mix(int16_t *out, int frames)
                 b = (S8(ip) + 2 * S8(ip + 1) + S8(ip + 2)) << 6;
                 #undef S8
             }
+            else if (s->stereo) {
+                const int16_t *d = s->data; uint32_t i1 = ip + 1 < n ? ip + 1 : ip;
+                int32_t l = d[2 * ip] + (int32_t)(((int64_t)(d[2 * i1] - d[2 * ip]) * fr) >> 16);
+                int32_t r = d[2 * ip + 1] + (int32_t)(((int64_t)(d[2 * i1 + 1] - d[2 * ip + 1]) * fr) >> 16);
+                int lv = (int)((int64_t)l * s->vol >> 15), rv = (int)((int64_t)r * s->vol >> 15);
+                acc += lv; accr += rv - lv;
+                s->pos += 0x10000ull / 2;
+                continue;
+            }
             else { a = s->data[ip]; b = ip + 1 < n ? s->data[ip + 1] : a; }
             int32_t smp = a + (int32_t)(((int64_t)(b - a) * fr) >> 16);
             acc += (int)((int64_t)smp * s->vol >> 15);
             uint64_t np = s->pos + (0x10000ull / 2);          /* 22050 -> 44100: half a source sample per output frame */
             s->pos = np;
         }
-        acc = acc * g_opt.volume / 100;
-        if (acc > 32767) acc = 32767; else if (acc < -32768) acc = -32768;
-        out[2 * f] = out[2 * f + 1] = (int16_t)acc;
+        int l = acc * g_opt.volume / 100, r = (acc + accr) * g_opt.volume / 100;
+        if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+        if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+        out[2 * f] = (int16_t)l; out[2 * f + 1] = (int16_t)r;
     }
 }
 static DWORD WINAPI snd_thread(LPVOID unused)
@@ -1178,7 +1191,11 @@ static int hmi_call(CONTEXT *c)
         {   static uint32_t seenf[32]; static int nsf; uint32_t fl = *(const uint32_t *)(st + 0x28); int f = 0;
             for (int q = 0; q < nsf; q++) if (seenf[q] == fl) f = 1;
             if (!f && nsf < 32) { seenf[nsf++] = fl; if (nl > 40) nl = 40; }           /* always show the first sample of each flag value */ }
-        if (*(const uint32_t *)(st + 0x28) == 0x100) LOG("  movie sound starts, %u bytes per frame\n", *(const uint32_t *)(uintptr_t)(g_obj[1].base + 0x9974c));
+        if (*(const uint32_t *)(st + 0x28) == 0x100) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+            LOG("  movie sound starts, %u bytes per frame, t=%.1f\n", *(const uint32_t *)(uintptr_t)(g_obj[1].base + 0x9974c), q.QuadPart * 1000.0 / f.QuadPart); }
+        if (getenv("STTNG_HOST_SNDDUMP") && !cb && len > 64) {      /* debugging: save one-shot samples as raw files */
+            static int nd; char fn[64]; snprintf(fn, sizeof fn, "snd%02d_%x.raw", nd++, *(const uint32_t *)(st + 0x28));
+            FILE *f = fopen(fn, "wb"); if (f) { fwrite((const void *)(uintptr_t)data, 1, len, f); fclose(f); } }
         if (nl <= 40) { LOG("  StartSample: data %08x len %u vol %x cb %08x flags %x -> slot %d  st:", data, len, vol, cb, *(const uint32_t *)(st + 0x28), slot);
             for (int q = 0; q < 0x40; q += 4) LOG(" %x", *(const uint32_t *)(st + q)); LOG("\n"); }
         if (nl <= 40) { const uint8_t *dd = (const uint8_t *)(uintptr_t)data; char hx[100]; int hn = 0;
@@ -1189,6 +1206,9 @@ static int hmi_call(CONTEXT *c)
         struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
         v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0; v->lastpos = 0; v->early = 0;
         v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4200);        /* flags: music 0x300 and effects 0x4110 are 16-bit, movies (0x100) 8-bit */
+        v->stereo = !v->bits8 && (*(const uint32_t *)(st + 0x28) & 0x10); /* effects (0x4110) are stereo: checked on a door sound, each
+                                                                          * channel smooth on its own; played as mono they came out at
+                                                                          * double speed with a loud high-pitched tone */
         v->active = 1;
         c->Eax = slot; return 1;
     }
@@ -1203,7 +1223,7 @@ static int hmi_call(CONTEXT *c)
     if (!strcmp(nm, "SampleDone"))  { c->Eax = a[2] >= SND_VOICES ? 0xA : !g_voice[a[2]].active; return 1; }
     if (!strcmp(nm, "GetPosition")) { /* bytes played since StartSample: the movie player derives its frame clock from it */
         struct Voice *v = a[2] < SND_VOICES ? &g_voice[a[2]] : NULL;
-        c->Eax = v && v->active ? v->done + (v->starved ? 0 : (uint32_t)((v->pos >> 16) * (v->bits8 ? 1 : 2))) : 0;
+        c->Eax = v && v->active ? v->done + (v->starved ? 0 : (uint32_t)((v->pos >> 16) * (v->bits8 ? 1 : v->stereo ? 4 : 2))) : 0;
         static int posall = -1; if (posall < 0) posall = getenv("STTNG_HOST_POSALL") != NULL;
         if (v && v->active && (v->bits8 || posall)) {   /* movies only: they pace frames by it */
             /* The mixer runs ahead of the speaker by the queued buffers and moves in 23 ms steps, and waveOut's play position moves
@@ -1675,7 +1695,7 @@ int main(int argc, char **argv)
             DWORD rc = 0; GetExitCodeProcess(pi.hProcess, &rc); return (int)rc;
         }
     }
-    g_log = fopen("host.log", "w");
+    g_log = fopen(getenv("STTNG_HOST_LOG") ? getenv("STTNG_HOST_LOG") : "host.log", "w");   /* tests: a log of their own */
     g_sound = getenv("STTNG_HOST_NOSOUND") == NULL;
     _set_invalid_parameter_handler(bad_param);
     if (!VirtualAlloc((void *)POOL_BASE, POOL_END - POOL_BASE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||

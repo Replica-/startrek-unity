@@ -344,3 +344,8 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   whole-number scaling / stretch; smooth scaling; 1x/2x/3x window), Audio (volume, mute, also Ctrl+M), Game (intro movies at
   start-up). Saved in `host/sttng-host.ini`. With intro movies off, the intro routine still runs its start-up work after the
   two play calls (returning from it straight away ends the game).
+- Sound effects (start flags 0x4110, e.g. doors) are 16-bit **stereo**: checked on a door sound, each channel is smooth on its
+  own while the interleaved stream is not. Played as mono they ran at double speed with a loud high-pitched tone. The mixer now
+  mixes in stereo (mono voices to both sides). `STTNG_HOST_SNDDUMP=1` saves one-shot samples as raw files for this kind of check.
+- Test copies: `STTNG_HOST_LOG=<file>` gives a run its own log; the options file is `<exe name>.ini`, so a test build
+  (`sttng-host-test.exe`) never touches the player's settings.
