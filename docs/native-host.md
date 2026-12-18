@@ -349,3 +349,11 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   mixes in stereo (mono voices to both sides). `STTNG_HOST_SNDDUMP=1` saves one-shot samples as raw files for this kind of check.
 - Test copies: `STTNG_HOST_LOG=<file>` gives a run its own log; the options file is `<exe name>.ini`, so a test build
   (`sttng-host-test.exe`) never touches the player's settings.
+- Streamed sounds with start flags 0x110 (doors) are 16-bit stereo too; they were taken for 8-bit and played as raw noise.
+  8-bit is now only the movie sound (0x100). Seen so far: 0x100 movie (8-bit mono), 0x300 music (16-bit mono), 0x110 streamed
+  effects and 0x4110 one-shot effects (16-bit stereo).
+- Audio: 6 x 288-frame buffers (~39 ms) and a time-critical sound thread, as a margin against crackles from late refills.
+- **F10 options panel**, drawn into the picture in the style of the game's pause panel (grey frame, blue LCARS screen, grey
+  buttons): fullscreen, shape (4:3 / sharp / stretch), smooth scaling, window size, volume, sound on/off, intro movies, quit,
+  resume. The game is paused while it is open (no timer ticks, the mixer stands still, input goes to the panel). Esc or F10
+  closes it. Script event `ms:o:` toggles it in headless tests.

@@ -405,6 +405,7 @@ static void opt_save(void)
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
 #undef OPT_W
 }
+static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
 static volatile uint32_t g_mixed_frames;                        /* 44.1 kHz frames mixed so far (ahead of what is audible) */
 static HWAVEOUT g_wo;
 /* Output frames heard so far, smooth: the performance counter, corrected towards waveOut's position (or, without a device,
@@ -432,6 +433,7 @@ static double snd_heard_frames(void)
 static void snd_mix(int16_t *out, int frames)
 {
     g_mixed_frames += frames;
+    if (g_paused) { memset(out, 0, (size_t)frames * 4); return; }
     for (int f = 0; f < frames; f++) {
         int acc = 0, accr = 0;                                     /* acc: left (and mono voices), accr: extra right-only part */
         for (int v = 0; v < SND_VOICES; v++) {
@@ -486,8 +488,9 @@ static DWORD WINAPI snd_thread(LPVOID unused)
     /* Small buffers, refilled as soon as the device returns one (event callback): the mixer stays only ~25 ms ahead of the
      * speaker. The movie player reads its sound from the file in step with the clock it gets from GetPosition, so a mixer far
      * ahead of what is heard runs its 2 KB stream dry (gaps in the sound, movies at ~85% speed). */
-    enum { NBUF = 4, FRAMES = 288 };
+    enum { NBUF = 6, FRAMES = 288 };                  /* ~39 ms in flight: enough margin against short stalls, little lag */
     timeBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);   /* a late refill is an audible crackle */
     HANDLE wev = CreateEventA(NULL, FALSE, FALSE, NULL);
     static int16_t bufs[NBUF][FRAMES * 2]; WAVEHDR hdr[NBUF]; HWAVEOUT wo = NULL;
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
@@ -573,6 +576,7 @@ static void input_mouse(int px, int py, uint32_t buttons)
     if (ch & 2) ev |= (buttons & 2) ? 8 : 0x10;
     g_mb = buttons; g_mpend |= ev;
 }
+static void menu_open(int on); static int menu_pointer(int px, int py, uint32_t buttons);
 /* STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..." drives input without any window messages (headless testing). */
 static void input_script(void)
 {
@@ -588,7 +592,8 @@ static void input_script(void)
         if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
         else if (kind == 'w') { sscanf(sp, "%d%n", &a, &n); wig_until = GetTickCount() + a; }
         else if (kind == 'c') { unsigned fn = 0, arg = 0; sscanf(sp, "%x:%x%n", &fn, &arg, &n); g_call_fn = g_obj[0].base + fn; g_call_arg = g_obj[1].base + arg; g_call_pend = 1; }
-        else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); input_mouse(a, b, c2); }
+        else if (kind == 'o') { menu_open(!g_paused); n = 0; }
+        else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); if (!menu_pointer(a, b, c2)) input_mouse(a, b, c2); }
         sp += n; if (*sp == ';') sp++;
         LOG("script input: %c at %ums\n", kind, ms);
     }
@@ -630,64 +635,166 @@ static void disp_window_scale(HWND h, int k)
     SetWindowPos(h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
     g_disp_dirty = 1;
 }
-enum { MI_FULL = 1, MI_ASP0, MI_ASP1, MI_ASP2, MI_SMOOTH, MI_WIN1, MI_WIN2, MI_WIN3, MI_VOL100, MI_VOL75, MI_VOL50, MI_VOL25, MI_MUTE, MI_INTRO, MI_QUIT };
-static void disp_menu(HWND h)
+/* ---- Options panel (F10), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
+ * with a blue LCARS border and blue rounded items, grey buttons with pale yellow labels below. 640x480 coordinates. ---- */
+enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_QUIT, OB_RESUME };
+static struct { RECT r; int id; } g_ob[16]; static int g_nob;
+static int g_menu_hover;
+static uint32_t g_ovl[640 * 480];                      /* the panel, 0xFF00FF where the game shows through */
+static volatile int g_ovl_dirty = 1;
+static HWND g_menu_hwnd;
+static const char *menu_scale_name(void) { return g_opt.aspect == 1 ? "4:3" : g_opt.aspect == 2 ? "SHARP" : "STRETCH"; }
+static void menu_round(HDC dc, int x0, int y0, int x1, int y1, int rad, COLORREF fill, COLORREF edge)
 {
-    if (g_mb) input_mouse(g_mx / 8, g_my / 8, 0);       /* release held buttons: the game must not see a drag */
-    HMENU vid = CreatePopupMenu(), aud = CreatePopupMenu(), game = CreatePopupMenu(), m = CreatePopupMenu();
-    UINT ck = MF_STRING | MF_CHECKED, un = MF_STRING;
-    AppendMenuA(vid, g_opt.fullscreen ? ck : un, MI_FULL, "&Fullscreen\tAlt+Enter");
-    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(vid, g_opt.aspect == 1 ? ck : un, MI_ASP1, "Keep &4:3 shape");
-    AppendMenuA(vid, g_opt.aspect == 2 ? ck : un, MI_ASP2, "&Whole-number scaling (sharpest)");
-    AppendMenuA(vid, g_opt.aspect == 0 ? ck : un, MI_ASP0, "&Stretch to window");
-    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(vid, g_opt.smooth ? ck : un, MI_SMOOTH, "S&mooth scaling");
-    AppendMenuA(vid, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(vid, un, MI_WIN1, "Window 640 x 480 (&1x)");
-    AppendMenuA(vid, un, MI_WIN2, "Window 1280 x 960 (&2x)");
-    AppendMenuA(vid, un, MI_WIN3, "Window 1920 x 1440 (&3x)");
-    AppendMenuA(aud, g_opt.volume == 100 ? ck : un, MI_VOL100, "Volume 100%");
-    AppendMenuA(aud, g_opt.volume == 75 ? ck : un, MI_VOL75, "Volume 75%");
-    AppendMenuA(aud, g_opt.volume == 50 ? ck : un, MI_VOL50, "Volume 50%");
-    AppendMenuA(aud, g_opt.volume == 25 ? ck : un, MI_VOL25, "Volume 25%");
-    AppendMenuA(aud, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(aud, g_opt.mute ? ck : un, MI_MUTE, "&Mute\tCtrl+M");
-    AppendMenuA(game, g_opt.intro ? ck : un, MI_INTRO, "&Intro movies at start-up (next start)");
-    AppendMenuA(m, MF_POPUP, (UINT_PTR)vid, "&Video");
-    AppendMenuA(m, MF_POPUP, (UINT_PTR)aud, "&Audio");
-    AppendMenuA(m, MF_POPUP, (UINT_PTR)game, "&Game");
-    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(m, un, MI_QUIT, "&Quit");
-    POINT pt; RECT dr = disp_dest(h); pt.x = dr.left + 16; pt.y = dr.top + 16; ClientToScreen(h, &pt);
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, h, NULL);
-    DestroyMenu(m);                                      /* destroys the submenus too */
-    switch (cmd) {
-    case MI_FULL: g_opt.fullscreen ^= 1; disp_apply_fullscreen(h); break;
-    case MI_ASP0: g_opt.aspect = 0; break;
-    case MI_ASP1: g_opt.aspect = 1; break;
-    case MI_ASP2: g_opt.aspect = 2; break;
-    case MI_SMOOTH: g_opt.smooth ^= 1; break;
-    case MI_WIN1: disp_window_scale(h, 1); break;
-    case MI_WIN2: disp_window_scale(h, 2); break;
-    case MI_WIN3: disp_window_scale(h, 3); break;
-    case MI_VOL100: g_opt.volume = 100; break;
-    case MI_VOL75: g_opt.volume = 75; break;
-    case MI_VOL50: g_opt.volume = 50; break;
-    case MI_VOL25: g_opt.volume = 25; break;
-    case MI_MUTE: g_opt.mute ^= 1; break;
-    case MI_INTRO: g_opt.intro ^= 1; break;
-    case MI_QUIT: LOG("quit from the menu\n"); ExitProcess(0);
+    HBRUSH b = CreateSolidBrush(fill); HPEN p = CreatePen(PS_SOLID, 1, edge);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, x0, y0, x1, y1, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(b); DeleteObject(p);
+}
+static HFONT menu_font(int h, int weight, int italic)
+{
+    static const char *faces[] = { "Bahnschrift SemiBold Condensed", "Bahnschrift Condensed", "Arial Narrow", "Arial" };
+    for (int i = 0; i < 4; i++) {
+        HFONT f = CreateFontA(-h, 0, 0, 0, weight, italic, 0, 0, ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, faces[i]);
+        if (f) { HDC t = CreateCompatibleDC(NULL); HGDIOBJ o = SelectObject(t, f); char nm[64] = ""; GetTextFaceA(t, sizeof nm, nm);
+                 SelectObject(t, o); DeleteDC(t); if (!_stricmp(nm, faces[i]) || i == 3) return f; DeleteObject(f); }
+    }
+    return (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+}
+static void menu_text(HDC dc, HFONT f, const char *t, RECT r, COLORREF c, UINT fmt)
+{
+    HGDIOBJ o = SelectObject(dc, f); SetTextColor(dc, c); SetBkMode(dc, TRANSPARENT);
+    DrawTextA(dc, t, -1, &r, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX); SelectObject(dc, o);
+}
+static void menu_add(int id, int x0, int y0, int x1, int y1) { if (g_nob < 16) { g_ob[g_nob].r = (RECT){ x0, y0, x1, y1 }; g_ob[g_nob].id = id; g_nob++; } }
+/* A blue LCARS item like the game's LOAD/SAVE: end caps and bars around a blue label. */
+static void menu_lcars(HDC dc, HFONT f, int id, int x0, int y0, int x1, const char *label, int lit, int hover)
+{
+    COLORREF blue = hover ? RGB(150, 210, 255) : lit ? RGB(40, 140, 240) : RGB(18, 70, 130); int y1 = y0 + 24;
+    HBRUSH b = CreateSolidBrush(blue);
+    menu_round(dc, x0, y0, x0 + 20, y1, 22, blue, blue); { RECT q = { x0 + 10, y0, x0 + 16, y1 }; FillRect(dc, &q, b); }   /* rounded end cap */
+    { RECT q = { x0 + 19, y0, x0 + 31, y1 }; FillRect(dc, &q, b); }                                                         /* bar */
+    menu_round(dc, x1 - 20, y0, x1, y1, 22, blue, blue); { RECT q = { x1 - 16, y0, x1 - 10, y1 }; FillRect(dc, &q, b); }
+    { RECT q = { x1 - 31, y0, x1 - 19, y1 }; FillRect(dc, &q, b); }
+    DeleteObject(b);
+    RECT t = { x0 + 33, y0 - 3, x1 - 33, y1 + 3 }; menu_text(dc, f, label, t, blue, DT_CENTER);
+    menu_add(id, x0, y0, x1, y1);
+}
+/* A grey bevelled button like SOUND LEVELS / TEXT OFF: lit (olive, pale yellow text) when the setting is on. */
+static void menu_button(HDC dc, HFONT f, int id, int x0, int y0, int x1, int y1, const char *label, int lit, int hover)
+{
+    menu_round(dc, x0, y0, x1, y1, 12, RGB(36, 36, 36), RGB(20, 20, 20));
+    menu_round(dc, x0 + 1, y0 + 1, x1 - 1, y1 - 1, 12, RGB(36, 36, 36), RGB(96, 96, 96));
+    COLORREF in = lit ? RGB(104, 100, 72) : RGB(52, 52, 52); if (hover) in = lit ? RGB(128, 124, 90) : RGB(70, 70, 70);
+    menu_round(dc, x0 + 6, y0 + 5, x1 - 6, y1 - 5, 6, in, RGB(24, 24, 24));
+    RECT t = { x0 + 6, y0 + 4, x1 - 6, y1 - 4 }; menu_text(dc, f, label, t, lit ? RGB(240, 230, 160) : RGB(150, 150, 135), DT_CENTER);
+    menu_add(id, x0, y0, x1, y1);
+}
+static void menu_dots(HDC dc, int x0, int y, int n, int lit)
+{
+    for (int i = 0; i < n; i++) { int cx = x0 + i * 13; COLORREF c = i == lit ? RGB(140, 210, 255) : RGB(30, 110, 200), e = RGB(10, 30, 60);
+        menu_round(dc, cx - (i == lit ? 5 : 3), y - (i == lit ? 5 : 3), cx + (i == lit ? 5 : 3), y + (i == lit ? 5 : 3), 10, c, e); }
+}
+static void menu_render(void)
+{
+    static HDC dc; static HBITMAP bm; static uint32_t *bits; static HFONT fbig, fitem, fbtn, ftitle;
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 640; bi.bmiHeader.biHeight = -480;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0); SelectObject(dc, bm);
+        fbig = menu_font(34, FW_BOLD, 1); fitem = menu_font(21, FW_SEMIBOLD, 0); fbtn = menu_font(20, FW_SEMIBOLD, 0); ftitle = menu_font(19, FW_NORMAL, 0);
+    }
+    g_nob = 0;
+    { RECT all = { 0, 0, 640, 480 }; HBRUSH k = CreateSolidBrush(RGB(255, 0, 255)); FillRect(dc, &all, k); DeleteObject(k); }
+    int X0 = 105, Y0 = 28, X1 = 535, Y1 = 452;                       /* the panel */
+    menu_round(dc, X0, Y0, X1, Y1, 26, RGB(74, 74, 74), RGB(30, 30, 30));
+    menu_round(dc, X0 + 3, Y0 + 3, X1 - 3, Y1 - 3, 22, RGB(74, 74, 74), RGB(110, 110, 110));
+    for (int y = Y0 + 14; y < Y1 - 14; y += 3) { HPEN p = CreatePen(PS_SOLID, 1, RGB(58, 58, 58)); HGDIOBJ o = SelectObject(dc, p);   /* ribbed sides */
+        MoveToEx(dc, X0 + 6, y, NULL); LineTo(dc, X0 + 16, y); MoveToEx(dc, X1 - 16, y, NULL); LineTo(dc, X1 - 6, y); SelectObject(dc, o); DeleteObject(p); }
+    menu_round(dc, X0 + 22, Y0 + 14, X0 + 206, Y0 + 38, 14, RGB(16, 16, 16), RGB(100, 100, 100)); menu_dots(dc, X0 + 36, Y0 + 26, 13, 9);
+    menu_round(dc, X0 + 214, Y0 + 10, X1 - 22, Y0 + 44, 14, RGB(10, 10, 10), RGB(100, 100, 100));
+    { RECT t = { X0 + 214, Y0 + 10, X1 - 34, Y0 + 44 }; menu_text(dc, ftitle, "Game paused", t, RGB(225, 225, 225), DT_RIGHT); }
+    /* the black screen: a blue LCARS frame open at the bottom, the setting items below it like the game's LOAD/SAVE */
+    int SX0 = X0 + 22, SY0 = Y0 + 50, SX1 = X1 - 22, SY1 = Y0 + 268;
+    menu_round(dc, SX0, SY0, SX1, SY1, 18, RGB(0, 0, 0), RGB(100, 100, 100));
+    COLORREF lb = RGB(30, 128, 230);
+    menu_round(dc, SX0 + 10, SY0 + 10, SX1 - 10, SY1 - 50, 34, lb, lb);
+    menu_round(dc, SX0 + 22, SY0 + 22, SX1 - 22, SY1 - 30, 22, RGB(0, 0, 0), RGB(0, 0, 0));
+    { RECT cut = { SX0 + 22, SY1 - 80, SX1 - 22, SY1 - 50 }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &cut, k); DeleteObject(k); }
+    { RECT t = { SX0 + 30, SY0 + 30, SX1 - 30, SY0 + 76 }; menu_text(dc, fbig, "DISPLAY", t, lb, DT_CENTER); }
+    { RECT t1 = { SX0 + 30, SY0 + 82, SX1 - 30, SY0 + 102 }, t2 = { SX0 + 30, SY0 + 104, SX1 - 30, SY0 + 124 };
+      menu_text(dc, ftitle, "F10 or ESC: back to the game", t1, RGB(18, 90, 170), DT_CENTER);
+      menu_text(dc, ftitle, "ALT+ENTER: fullscreen    CTRL+M: sound on/off", t2, RGB(18, 90, 170), DT_CENTER); }
+    char b2[24], b4[24]; RECT cr0 = { 0 };
+    snprintf(b2, sizeof b2, "SHAPE %s", menu_scale_name());
+    if (g_menu_hwnd) GetClientRect(g_menu_hwnd, &cr0);
+    snprintf(b4, sizeof b4, "WINDOW %dX", cr0.right >= 1600 ? 3 : cr0.right >= 1000 ? 2 : 1);
+    int IW = 160, L0 = SX0 + 10, R1 = SX1 - 10, IY0 = SY1 - 72, IY1 = SY1 - 40;
+    menu_lcars(dc, fitem, OB_FULL, L0, IY0, L0 + IW, "FULLSCREEN", g_opt.fullscreen, g_menu_hover == OB_FULL);
+    menu_lcars(dc, fitem, OB_SMOOTH, L0, IY1, L0 + IW, "SMOOTH", g_opt.smooth, g_menu_hover == OB_SMOOTH);
+    menu_lcars(dc, fitem, OB_SCALE, R1 - IW, IY0, R1, b2, 1, g_menu_hover == OB_SCALE);
+    menu_lcars(dc, fitem, OB_WIN, R1 - IW, IY1, R1, b4, 1, g_menu_hover == OB_WIN);
+    { int ex = (SX0 + SX1) / 2, ey = (IY0 + IY1 + 24) / 2;            /* emblem between the items */
+      menu_round(dc, ex - 26, ey - 26, ex + 26, ey + 26, 52, RGB(200, 200, 200), RGB(90, 90, 90));
+      menu_round(dc, ex - 21, ey - 21, ex + 21, ey + 21, 42, RGB(30, 90, 170), RGB(10, 40, 90));
+      static const int st[][2] = { {-9,-6}, {4,-11}, {10,2}, {-3,8}, {-12,5}, {7,10}, {0,-2}, {-6,-13}, {13,-6} };
+      for (int k = 0; k < 9; k++) SetPixel(dc, ex + st[k][0], ey + st[k][1], RGB(235, 240, 255)); }
+    /* grey buttons */
+    char v[40], mu[40], in[40]; snprintf(v, sizeof v, "VOLUME %d%%", g_opt.volume); snprintf(mu, sizeof mu, "SOUND %s", g_opt.mute ? "OFF" : "ON");
+    snprintf(in, sizeof in, "INTRO MOVIES %s", g_opt.intro ? "ON" : "OFF");
+    int BY = SY1 + 12, BX0 = X0 + 22, BXM = (X0 + X1) / 2, BX1 = X1 - 22;
+    menu_button(dc, fbtn, OB_VOL, BX0, BY, BXM - 6, BY + 40, v, g_opt.volume > 0 && !g_opt.mute, g_menu_hover == OB_VOL);
+    menu_button(dc, fbtn, OB_MUTE, BXM + 6, BY, BX1, BY + 40, mu, !g_opt.mute, g_menu_hover == OB_MUTE);
+    menu_button(dc, fbtn, OB_INTRO, BX0, BY + 50, BXM - 6, BY + 90, in, g_opt.intro, g_menu_hover == OB_INTRO);
+    menu_round(dc, BXM + 6, BY + 56, BX1, BY + 84, 14, RGB(16, 16, 16), RGB(100, 100, 100)); menu_dots(dc, BXM + 22, BY + 70, 13, 6);
+    menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + 140, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
+    menu_button(dc, fbtn, OB_RESUME, BX1 - 160, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME);
+    GdiFlush();
+    for (int i = 0; i < 640 * 480; i++) g_ovl[i] = bits[i] & 0xFFFFFF;
+    g_ovl_dirty = 0;
+}
+static void menu_open(int on)
+{
+    if (on == g_paused) return;
+    if (on && g_mb) input_mouse(g_mx / 8, g_my / 8, 0);    /* release held buttons first: the game must not see a drag */
+    g_paused = on; g_menu_hover = 0; g_ovl_dirty = 1; g_disp_dirty = 1;
+    LOG("options panel %s\n", on ? "opened" : "closed");
+}
+static void menu_action(int id)
+{
+    HWND h = g_menu_hwnd;
+    switch (id) {
+    case OB_FULL: g_opt.fullscreen ^= 1; if (h) disp_apply_fullscreen(h); break;
+    case OB_SCALE: g_opt.aspect = g_opt.aspect == 1 ? 2 : g_opt.aspect == 2 ? 0 : 1; break;
+    case OB_SMOOTH: g_opt.smooth ^= 1; break;
+    case OB_WIN: { static int k = 2; RECT cr; if (h && GetClientRect(h, &cr)) k = cr.right / 640 >= 3 ? 1 : cr.right / 640 + 1; if (h) disp_window_scale(h, k); break; }
+    case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
+    case OB_MUTE: g_opt.mute ^= 1; break;
+    case OB_INTRO: g_opt.intro ^= 1; break;
+    case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
+    case OB_RESUME: menu_open(0); return;
     default: return;
     }
-    g_disp_dirty = 1; opt_save();
+    opt_save(); g_ovl_dirty = 1; g_disp_dirty = 1;
+}
+/* Pointer input while the panel is open; returns 1 if the panel took it. */
+static int menu_pointer(int px, int py, uint32_t buttons)
+{
+    static uint32_t last;
+    if (!g_paused) { last = buttons; return 0; }
+    int hov = 0; for (int i = 0; i < g_nob; i++) if (px >= g_ob[i].r.left && px < g_ob[i].r.right && py >= g_ob[i].r.top && py < g_ob[i].r.bottom) hov = g_ob[i].id;
+    if (hov != g_menu_hover) { g_menu_hover = hov; g_ovl_dirty = 1; }
+    if ((buttons & 1) && !(last & 1) && hov) menu_action(hov);
+    last = buttons; return 1;
 }
 static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    g_menu_hwnd = h;
     if (m == WM_SIZE) g_disp_dirty = 1;
     if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }   /* the game draws its own pointer */
     if ((m == WM_SYSKEYDOWN || m == WM_KEYDOWN) && !(l & 0x40000000)) {   /* host keys: never passed to the game */
-        if (w == VK_F10) { disp_menu(h); return 0; }
+        if (w == VK_F10) { menu_open(!g_paused); return 0; }
+        if (g_paused && w == VK_ESCAPE) { menu_open(0); return 0; }
         if (w == VK_RETURN && (l & 0x20000000)) { g_opt.fullscreen ^= 1; disp_apply_fullscreen(h); opt_save(); return 0; }
         if (w == 'M' && (GetKeyState(VK_CONTROL) & 0x8000)) { g_opt.mute ^= 1; opt_save(); return 0; }
     }
@@ -696,6 +803,7 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
         unsigned sc = (l >> 16) & 0xFF, up = (m == WM_KEYUP || m == WM_SYSKEYUP);
         if (!up && (l & 0x40000000)) return 0;                          /* auto-repeat: the game does its own */
+        if (g_paused && !up) return 0;                                  /* the panel is open: keys don't reach the game */
         if (w == VK_PAUSE) return 0;
         if (l & 0x01000000) key_push(0xE0);                             /* extended key prefix */
         key_push((uint8_t)(sc | (up ? 0x80 : 0)));
@@ -706,7 +814,7 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         int px = ((int)(short)LOWORD(l) - dr.left) * 640 / (dw ? dw : 1), py = ((int)(short)HIWORD(l) - dr.top) * 480 / (dh ? dh : 1);
         uint32_t b = g_mb;
         if (m == WM_LBUTTONDOWN) b |= 1; else if (m == WM_LBUTTONUP) b &= ~1u; else if (m == WM_RBUTTONDOWN) b |= 2; else if (m == WM_RBUTTONUP) b &= ~2u;
-        input_mouse(px, py, b);
+        if (!menu_pointer(px, py, b)) input_mouse(px, py, b);
         return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -750,6 +858,10 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 const uint16_t *s = (const uint16_t *)snap;
                 for (int i = 0; i < 640 * 480; i++) { unsigned v = s[i]; unsigned rr = (v >> 11) & 31, gg = (v >> 5) & 63, bb = v & 31;
                     px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
+            }
+            if (g_paused) {
+                if (g_ovl_dirty) menu_render();
+                for (int i = 0; i < 640 * 480; i++) { uint32_t o = g_ovl[i]; px[i] = o == 0xFF00FF ? (px[i] >> 2) & 0x3F3F3F : o; }
             }
             RECT cr, dr = disp_dest(hw); GetClientRect(hw, &cr);
             if (InterlockedExchange(&g_disp_dirty, 0)) FillRect(dc, &cr, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -937,6 +1049,7 @@ static DWORD WINAPI timer_thread(LPVOID unused)
             } }
         uint32_t handler = g_vec[8];
         if (!handler || handler == (uint32_t)(uintptr_t)g_iret_stub) continue;   /* the game has not hooked INT 08h yet */
+        if (g_paused) continue;                                                  /* options panel open: the game's clock stands still */
         if (g_pend_tick) g_ticks_skipped++;                                      /* the previous tick was never taken: coalesce, like a masked PIC */
         g_pend_tick = 1;
     }
@@ -1205,7 +1318,9 @@ static int hmi_call(CONTEXT *c)
         if (slot < 0 || len < 4) { c->Eax = slot < 0 ? 0xFFFFFFFFu : 0; return 1; }
         struct Voice *v = &g_voice[slot]; v->active = 0; v->data = (const int16_t *)(uintptr_t)data; v->len = len; v->pos = 0;
         v->vol = vol > 0x7fff ? 0x7fff : (int)vol; v->cb = cb; v->nn = 0; v->toggle = 0; v->starved = 0; v->done = 0; v->lastpos = 0; v->early = 0;
-        v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4200);        /* flags: music 0x300 and effects 0x4110 are 16-bit, movies (0x100) 8-bit */
+        /* Start flags seen: 0x100 movie sound (8-bit mono), 0x300 music (16-bit mono), 0x110 streamed sounds such as doors
+         * (16-bit stereo; it was taken for 8-bit and played as raw noise), 0x4110 one-shot effects (16-bit stereo). */
+        v->bits8 = !(*(const uint32_t *)(st + 0x28) & 0x4210);
         v->stereo = !v->bits8 && (*(const uint32_t *)(st + 0x28) & 0x10); /* effects (0x4110) are stereo: checked on a door sound, each
                                                                           * channel smooth on its own; played as mono they came out at
                                                                           * double speed with a loud high-pitched tone */
