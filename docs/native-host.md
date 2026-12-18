@@ -255,3 +255,18 @@ buffer-finished callback), `ContinueSample` (queue the next buffer), `StopSample
   normal start; they are triggered by game events (arrivals, warp). Calling the play function (obj1+0xa1c6) switches to mode 111,
   allocates 8 x 64 KB frame buffers and returns to mode 101 within about a second: the movie does not actually play yet. Cause not
   found; the next step is to trace the FVF open/read path (INT 21h/31h) during a real in-game trigger such as engaging warp.
+
+### Why movies don't play (traced)
+
+- Hook arg `7fff0000+i` passes the name of movie-table entry i (heap addresses move between runs, so don't hardcode them).
+  `STTNG_HOST_TRACE=1` single-steps the hooked call and logs the first call to each distinct callee (obj1 offsets).
+- The game itself tries `teaser`/`title` at startup (mode 111 then 101 twice, before the save-game open) and fails the same way,
+  so this is not a hook artifact.
+- Failing path: play fn obj1+0xa1c6 -> obj1+0x79a0 (FVF_Video_Params) -> obj1+0x6aa8 (open) -> obj1+0x11699 -> obj1+0x636c, which
+  looks the name up in the resource table at obj2+0x9aafc (hash, obj1+0x5f90). The FVF is not in the table, so it returns -1;
+  obj1+0x6aa8 ignores that and reads 0x60 header bytes from handle -1/0 (INT 21h AX=3F01 on BX=0), then the player gives up.
+  No `open` of any .FVF is ever attempted. The table is built from STTNG.DIR (zip central directory, has no FVF) and directory
+  scans (D:\MISC, VOICE*, SCR, BST; the CD folders do not exist in cd/data), so FVFs on the CD root (cd/data/*.FVF) are never
+  registered. Hardlinking the FVFs into game/STTNG made no difference.
+- Next: find what registers loose files in that table (the `%s*.*` / `%s%s` scan strings near the `teaser.fvf`/`title.fvf`/
+  `shiptour.fvf` strings, and the "To play the cinematic sequence..." message), then make the host or the INI satisfy it.

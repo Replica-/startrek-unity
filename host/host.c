@@ -351,6 +351,7 @@ static volatile uint32_t g_sc_a0, g_sc_a1, g_sc_a2;
 static uint8_t *g_snd_entry;
 static volatile uint32_t g_call_fn, g_call_arg, g_call_pend;    /* test hook: run a game function (obj1 offset) on the game thread */
 static uint8_t *g_call_entry;
+static volatile LONG g_trace_left;                               /* STTNG_HOST_TRACE: single-step and log CALL targets after the test hook */
 static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if (((t + 1) & 63) != g_sq_head) { g_sq[t][0] = slot; g_sq[t][1] = src; g_sq_tail = (t + 1) & 63; } }
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
@@ -522,7 +523,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
             g_frames_shown++;
             const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
-            if (shot && (g_frames_shown % 240 == 0 && g_frames_shown <= 240 * 12)) {
+            if (shot && (g_frames_shown % 120 == 0 && g_frames_shown <= 120 * 60)) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
@@ -628,9 +629,12 @@ static void deliver_pending(CONTEXT *c)
         if (m) { g_cb_ax = m; g_cb_bx = g_mb; g_cb_cx = g_mx; g_cb_dx = g_my; entry = g_cb_entry; handler = g_mcb;
                  static int nlog; if (nlog++ < 10) LOG("mouse callback: mask %x buttons %x at %u,%u -> %08x\n", m, g_mb, g_mx, g_my, handler); }
     }
-    if (!entry && g_call_pend) { g_call_pend = 0; entry = g_call_entry; handler = g_call_fn; LOG("test hook: calling game function %08x(%08x)\n", g_call_fn, g_call_arg);
+    if (!entry && g_call_pend) { g_call_pend = 0; entry = g_call_entry; handler = g_call_fn;
+        { uint32_t mi = g_call_arg - (uint32_t)g_obj[1].base - 0x7fff0000u;   /* arg 7fff0000+i = name of movie table entry i */
+          if (mi < 64) g_call_arg = *(uint32_t *)(uintptr_t)(*(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9a630) + mi * 16 + 4); }
+        LOG("test hook: calling game function %08x(%08x)\n", g_call_fn, g_call_arg);
         { uint32_t cnt = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9a62c), tab = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9a630);
-          LOG("  movie table: %u entries at %08x\n", cnt, tab);
+          LOG("  movies flag [9955b]=%u, table:  %u entries at %08x\n", *(uint8_t *)(uintptr_t)(g_obj[1].base + 0x9955b), cnt, tab); LOG("  pack handle [996e0]=%u flag [996c8]=%u ctx [997a4]=%08x\n", *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x996e0), *(uint8_t *)(uintptr_t)(g_obj[1].base + 0x996c8), *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x997a4));
           for (uint32_t i = 0; i < cnt && i < 8 && tab > 0x10000; i++) { uint32_t np = *(uint32_t *)(uintptr_t)(tab + i * 16 + 4); LOG("   [%u] name %08x \"%.20s\" flag %u\n", i, np, np > 0x10000 ? (const char *)(uintptr_t)np : "", ((uint8_t *)(uintptr_t)tab)[i * 16 + 12]); } } }
     if (!entry && g_sq_head != g_sq_tail) {                                  /* streaming-buffer refill callback of the sound driver */
         unsigned h = g_sq_head; uint32_t slot = g_sq[h][0], src = g_sq[h][1]; g_sq_head = (h + 1) & 63;
@@ -649,6 +653,7 @@ static void deliver_pending(CONTEXT *c)
     g_isr_ret = c->Eip; g_isr_active = 1; memcpy(g_isr_vseg, g_vseg, sizeof g_vseg);
     *--sp = c->EFlags & ~0x100u; *--sp = c->SegCs; *--sp = (uint32_t)(uintptr_t)g_isr_tramp;   /* IRETD frame back to the HLT trampoline */
     c->Esp = (DWORD)(uintptr_t)sp; c->Eip = (DWORD)(uintptr_t)entry; g_isr_handler = handler; g_isr_started = 1;
+    if (entry == g_call_entry && handler == g_obj[0].base + 0xa1c6 && getenv("STTNG_HOST_TRACE")) { g_trace_left = 8000000; c->EFlags |= 0x100; }
     g_pend_since = 0;
 }
 
@@ -1107,11 +1112,21 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         LOG("  jump to null: esp=%08lx stack: %08lx %08lx %08lx %08lx\n", c->Esp, ((DWORD *)(uintptr_t)c->Esp)[0], ((DWORD *)(uintptr_t)c->Esp)[1], ((DWORD *)(uintptr_t)c->Esp)[2], ((DWORD *)(uintptr_t)c->Esp)[3]);
         for (unsigned k = 0; k < 32; k++) { unsigned i = (rn + k) & 31; LOG("  exc[%u] code=%08lx eip=%08lx esp=%08lx fl=%08lx addr=%08lx depth=%lu\n", k, ring[i].code, ring[i].eip, ring[i].esp, ring[i].fl, ring[i].exaddr, ring[i].nest); }
     }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && g_trace_left > 0 && !g_watch_rearm) {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)c->Eip;
+        if (c->Eip >= g_obj[0].base && c->Eip < g_obj[0].base + g_obj[0].vsize && ip[0] == 0xE8) {
+            uint32_t t = c->Eip + 5 + *(const int32_t *)(ip + 1);
+            static uint8_t seen[0x20000]; uint32_t to = t - (uint32_t)g_obj[0].base; if (to < 0x100000 && !(seen[to >> 3] & (1 << (to & 7)))) { seen[to >> 3] |= 1 << (to & 7); LOG("  trace: first call obj1+%x -> obj1+%x\n", c->Eip - (uint32_t)g_obj[0].base, to); }
+        }
+        if (--g_trace_left > 0) c->EFlags |= 0x100; else c->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && !g_watch_rearm) {
         if (g_step_req || (c->EFlags & 0x100)) { c->EFlags &= ~0x100u; g_step_req = 0; deliver_pending(c); return EXCEPTION_CONTINUE_EXECUTION; }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     LONG r = veh_inner(ep);
+    if (r == EXCEPTION_CONTINUE_EXECUTION && g_trace_left > 0) c->EFlags |= 0x100;
     if (r == EXCEPTION_CONTINUE_EXECUTION) {
         if (g_step_req && (c->EFlags & 0x100) && !g_watch_rearm) { c->EFlags &= ~0x100u; g_step_req = 0; }
         deliver_pending(c);
