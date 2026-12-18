@@ -7,6 +7,7 @@
  */
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
+#include <dwmapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -314,6 +315,86 @@ static int vbe_modeinfo(uint8_t *b, unsigned mode)
     return 1;
 }
 
+/* ---- Display: banked VGA window -> Win32 window ----
+ * The game draws through one 64 KB window at 0xA0000 and moves it with VBE 4F05h. We keep a full frame buffer; on a bank change
+ * the window is saved into its bank and the new bank loaded, so the buffer plus the live window is always the whole picture.
+ * A presenter thread converts it (8-bit palette or RGB565) and shows it paced by the compositor, i.e. at the monitor's refresh
+ * rate, independent of the game's own 72 Hz tick. */
+#define FB_SIZE (1024 * 1024)
+static uint8_t g_fb[FB_SIZE];
+static volatile unsigned g_bank;
+static uint8_t g_pal[256][3];                          /* 6-bit VGA DAC values */
+static unsigned g_pal_idx, g_pal_sub;
+static volatile int g_disp_started;
+static volatile unsigned g_frames_shown;
+
+static void disp_bank(unsigned nb)
+{
+    if (nb > 15) nb = 15;
+    memcpy(g_fb + g_bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);
+    memcpy((void *)(uintptr_t)VIDEO_BASE, g_fb + nb * 0x10000, 0x10000);
+    g_bank = nb;
+}
+static void disp_pal_write(unsigned port, uint32_t v)
+{
+    if (port == 0x3C8) { g_pal_idx = v & 0xFF; g_pal_sub = 0; return; }
+    g_pal[g_pal_idx & 0xFF][g_pal_sub] = v & 0x3F;
+    if (++g_pal_sub == 3) { g_pal_sub = 0; g_pal_idx++; }
+}
+static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_CLOSE || m == WM_DESTROY) { LOG("window closed\n"); ExitProcess(0); }
+    return DefWindowProcA(h, m, w, l);
+}
+static DWORD WINAPI disp_thread(LPVOID unused)
+{
+    (void)unused;
+    WNDCLASSA wc = {0}; wc.lpfnWndProc = disp_wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "sttng_host"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassA(&wc);
+    RECT r = {0, 0, 1280, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    static uint32_t px[640 * 480]; static uint8_t snap[FB_SIZE];
+    BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 640; bi.bmiHeader.biHeight = -480;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = GetDC(hw);
+    for (;;) {
+        MSG msg; while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+        const VMODE *vm = find_mode(g_cur_mode);
+        if (vm) {
+            unsigned bank = g_bank;
+            memcpy(snap, g_fb, sizeof snap);
+            memcpy(snap + bank * 0x10000, (void *)(uintptr_t)VIDEO_BASE, 0x10000);      /* the live window is the current bank */
+            if (vm->bpp == 8) {
+                for (int i = 0; i < 640 * 480; i++) { const uint8_t *p = g_pal[snap[i]]; px[i] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
+            } else {
+                const uint16_t *s = (const uint16_t *)snap;
+                for (int i = 0; i < 640 * 480; i++) { unsigned v = s[i]; unsigned rr = (v >> 11) & 31, gg = (v >> 5) & 63, bb = v & 31;
+                    px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
+            }
+            RECT cr; GetClientRect(hw, &cr);
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
+            g_frames_shown++;
+            const char *shot = getenv("STTNG_HOST_SHOT");     /* STTNG_HOST_SHOT=<prefix>: save frames 120, 360 and 720 as BMPs (no screen capture needed) */
+            if (shot && (g_frames_shown == 120 || g_frames_shown == 360 || g_frames_shown == 720)) {
+                char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
+                FILE *f = fopen(fn, "wb");
+                if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
+                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(px, 1, sizeof px, f); fclose(f); LOG("saved %s (mode %x)\n", fn, g_cur_mode); }
+            }
+        }
+        DwmFlush();                                      /* wait for the compositor: one frame per monitor refresh */
+    }
+    return 0;
+}
+static void disp_set_mode(unsigned mode, int clear)
+{
+    if (clear) { memset(g_fb, 0, sizeof g_fb); memset((void *)(uintptr_t)VIDEO_BASE, 0, 0x10000); g_bank = 0; }
+    g_cur_mode = mode;
+    if (!g_disp_started && find_mode(mode)) { g_disp_started = 1; CreateThread(NULL, 0, disp_thread, NULL, 0, NULL); }
+}
+
 /* DPMI 0300: simulate a real-mode interrupt. Only the video BIOS is answered. */
 static int dpmi_rm_int(CONTEXT *c)
 {
@@ -354,6 +435,7 @@ static void io_out(unsigned port, int size, uint32_t v)
         return;
     }
     if (port == 0x20 || port == 0xA0 || port == 0x21 || port == 0xA1) return;   /* PIC EOI / mask */
+    if (port == 0x3C8 || port == 0x3C9) { disp_pal_write(port, v); return; }
     if (logged++ < 40) LOG("  OUT port %03Xh = %02lX\n", port, (unsigned long)v);
 }
 
@@ -480,8 +562,11 @@ static int dos_int(uint8_t n, CONTEXT *c)
     } else if (n == 0x10) {                                              /* video BIOS, called from protected mode */
         if (ah == 0x4F) {
             unsigned fn = ax & 0xFF;
-            if (fn == 0x02) { LOG("  VBE 4F02 set mode %lx\n", c->Ebx & 0x7FFF); g_cur_mode = c->Ebx & 0x7FFF; SET_AX(c, 0x004F); return 1; }
-            if (fn == 0x05) { SET_AX(c, 0x004F); return 1; }             /* window position: bank switch (display not wired yet) */
+            if (fn == 0x02) { LOG("  VBE 4F02 set mode %lx\n", c->Ebx & 0x7FFF); disp_set_mode(c->Ebx & 0x7FFF, !(c->Ebx & 0x8000)); SET_AX(c, 0x004F); return 1; }
+            if (fn == 0x05) {                                            /* window position: bank switch */
+                if ((c->Ebx >> 8) & 0xFF) c->Edx = (c->Edx & ~0xFFFFu) | g_bank; else disp_bank(c->Edx & 0xFFFF);
+                SET_AX(c, 0x004F); return 1;
+            }
         }
         if (ax == 0x0003 || ah == 0x00) { LOG("  INT 10h set video mode %02lx\n", c->Eax & 0xFF); return 1; }
         if (ah == 0x0F) { SET_AX(c, 0x5003); c->Ebx &= 0xFFFF00FF; return 1; }   /* get video mode: 80 cols, mode 3 */

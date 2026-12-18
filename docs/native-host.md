@@ -189,3 +189,20 @@ mode 101h again, opens `SAVEGAME.0` (and looks for `savegame.idx`, not present) 
 1. Display: copy the 64 KB window to a 640x480 surface on `4F05h` bank changes and at present time, show it with a GPU
    swap chain at the monitor rate (this is where the frame-rate unlock happens).
 2. Keyboard (INT 09h + port 60h) and mouse (INT 33h), then sound and movies.
+
+## Milestone 6 result: the game is on screen
+
+The host now opens a resizable Win32 window (starts 2x, 1280x960) and shows what the game draws. Bank switches (`4F05h`) save/load
+64 KB pieces of a full frame buffer, palette writes (ports 3C8/3C9) feed an 8-bit palette, mode 111h is converted from RGB565.
+A presenter thread repaints once per compositor frame (`DwmFlush`), i.e. at the monitor's refresh rate and independent of the
+game's 72 Hz tick. `STTNG_HOST_SHOT=<prefix>` saves frames 120/360/720 as BMPs for checking without screen capture.
+
+Verified: the Spectrum HoloByte intro (rainbow swoosh, then logo) animates correctly in the native host.
+
+Honest caveat: presenting at monitor rate only makes the *same* game frames show with lower latency. Real extra smoothness
+needs interpolation between game frames (next), since the game redraws at its own tick rate.
+
+### Next
+1. Keyboard (INT 09h / port 60h) and mouse (INT 33h) so the game can be driven past the intro.
+2. Frame interpolation / smooth presentation; widescreen side panels.
+3. Sound and movies.
