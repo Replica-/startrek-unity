@@ -433,13 +433,23 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     frame would be lost (not seen yet); the render size is chosen when tactical starts (resize then re-enter).
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
-- **Worf's chase.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
-  (obj1+0x67324) for the Enterprise each frame. It fires (fire orders through obj1+0x75e1a) only when the target is in an
-  arc, and steers only in some branches: its chase writes a destination (the target's position into ship+0x1b8..+0x1c0,
-  +0x1c4 = 1, speed at +0x190). In the fights tried it never reached them (target "near", under 40000; flag obj2+0x120dc0
-  set), so the Enterprise flew straight and rarely fired. `[game] worf_chase` (default 1): on the tactical frame's INT3 the
-  host sets that destination twice a second while the target is further than 1500 units (speed 999 beyond 5000, 400
-  closer); the game's own flight code turns and flies the ship, and Worf's torpedoes then hit. Phasers were not seen used.
+- **Worf's tactics.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
+  (obj1+0x67324, called by the ship update at obj1+0x84d71) for the Enterprise each frame. On its own it fires torpedoes
+  (fire orders, obj1+0x75e1a(ship, flag, spread): the weapon is picked by obj1+0x77290 from the side facing the target, always
+  tube 6 fore or 7 aft) when the target is in an arc, phasers (obj1+0x7743d(ship)) only one chance in three every ~5 s inside
+  6500 units, retargets freely, and in the fights tried never steered (its chase, which writes a destination: ship+0x1b8..
+  +0x1c0, +0x1c4 = 1, speed at +0x190, was never reached). `[game] worf_tactics` (default 1) adds, in `worf_think`, run twice
+  a second from the tactical frame's INT3 (game thread; when he fires the host calls the game's function from there):
+  - who: a ship counts as attacking while it is armed (phaser/torpedo capacity left) and once it aims at the Enterprise
+    and fires (its weapons' charge drops) or our shields drop. Worf takes the nearest attacker; a target picked in the list
+    is the captain's and overrides him (CPT in the list; picking it again hands back). With no one to fight his AI call is
+    skipped (INT3 at 0x84d71), so he holds fire; a disarmed ship is left alone unless the captain picks it.
+  - how: ATTACK closes in towards the side of the target whose shield section is weakest (its heading from its
+    movement), at 999 / 600 / 300 as it gets near; phasers every ~1.5 s inside 6500, torpedoes as well once the target's
+    shields are under 35%. EVADE when our shields are under 30% or a fore section under 15%: away from the target (the
+    aft towards it, torpedoes from the aft tube) until our shields are back over 60%.
+  - the list shows attacking ships in red and a line with what Worf is doing (ATTACKING AFT SHIELD, EVADING, STANDING BY).
+  In a test fight: 22 phaser and 4 torpedo shots, the Warbird's shields from 1344 to 98.
 - **Crash fix: late single steps.** The timer thread delivers interrupts by setting the trap flag on the game thread; a
   trap could land after another exception had already taken the request (and Windows reports the flag cleared). The
   handler passed it on, the system's handlers (on the host's stack, while the game runs on its own stack) failed with
