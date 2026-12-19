@@ -354,7 +354,8 @@ static volatile uint32_t g_mx = 2560, g_my = 1920, g_mb;   /* mouse position in 
 static volatile uint32_t g_mpend;                      /* pending callback event mask (1 move, 2/4 left down/up, 8/0x10 right down/up) */
 static uint32_t g_mcb, g_mcb_mask;                     /* INT 33h AX=000Ch: user callback and call mask */
 static volatile uint32_t g_mcount[2][2], g_mpos[2][2][2];   /* [press|release][button] event counts and positions (AX=5, AX=6) */
-static void key_push(uint8_t sc) { unsigned t = g_kq_tail; if (((t + 1) & 127) != g_kq_head) { g_kq[t] = sc; g_kq_tail = (t + 1) & 127; } }
+static volatile DWORD g_game_click;          /* (defined below) also stamped by a key press: a target picked with the keyboard is the captain's too */
+static void key_push(uint8_t sc) { if (!(sc & 0x80)) g_game_click = GetTickCount(); unsigned t = g_kq_tail; if (((t + 1) & 127) != g_kq_head) { g_kq[t] = sc; g_kq_tail = (t + 1) & 127; } }
 
 /* ---- Sound engine: voices mixed on an audio thread, played through waveOut ----
  * Everything the game plays is 16-bit mono PCM at the driver rate it asked for (22050 Hz). Voices with a refill callback are the
@@ -1212,7 +1213,9 @@ static uint32_t g_seen_tgt; static int g_seen_ok;       /* the Enterprise's targ
 static uint32_t g_hostile[16]; static volatile int g_nhostile;
 static uint32_t g_worf_tgt;                             /* the target Worf fights, 0 = none */
 static volatile int g_worf_on, g_worf_mode;             /* DELEGATE on; his tactic: 0 standing by, 1 attack, 2 evade */
-static volatile int g_tactic_force;                     /* the captain's order (TACTICS button): 0 Worf decides, 1 attack, 2 evade */
+static volatile int g_tactic_force;                     /* the captain's order (AUTO/EVADE/ATTACK buttons): 0 Worf decides, 1 attack, 2 evade */
+static volatile int g_range_close;                      /* the range Worf keeps when attacking: 0 OPTIMAL (default), 1 CLOSE */
+enum { RANGE_OPTIMAL = 5500, RANGE_CLOSE = 3000 };
 static int gp_ok(uint32_t a) { return a >= 0x30000000u && a < g_dpmi_next; }
 typedef struct { int tot, cur, des, nsec, weap, wcap, sec[8]; char secn[8][24]; } SHIPST;   /* weap: charge, wcap: capacity left */
 static int ship_stat(uint32_t s, SHIPST *st)
@@ -1234,6 +1237,40 @@ static int ship_stat(uint32_t s, SHIPST *st)
     st->tot = st->des ? st->cur * 100 / st->des : 0;
     return 1;
 }
+/* Charge (+0x30) and design value (+0x38) summed over a ship's records whose lower-case name holds a (and b, if given). */
+static void sys_sum(uint32_t s, const char *a, const char *b, int *cur, int *des)
+{
+    *cur = *des = 0;
+    if (!gp_ok(s)) return;
+    uint32_t so = *(uint32_t *)(uintptr_t)(s + 0x564); if (!gp_ok(so)) return;
+    uint32_t arr = *(uint32_t *)(uintptr_t)(so + 0x20); int n = *(int32_t *)(uintptr_t)(so + 0x24);
+    if (!gp_ok(arr) || n <= 0 || n > 40 || !gp_ok(arr + n * 0x9c)) return;
+    for (int i = 0; i < n; i++) {
+        const uint8_t *r = (const uint8_t *)(uintptr_t)(arr + i * 0x9c); char lw[33];
+        for (int k = 0; k < 32; k++) lw[k] = (char)tolower(r[k]);
+        lw[32] = 0;
+        if (!strstr(lw, a) || (b && !strstr(lw, b))) continue;
+        int cu = *(const int32_t *)(r + 0x30), de = *(const int32_t *)(r + 0x38);
+        *cur += cu > 0 ? cu : 0; *des += de > 0 ? de : 0;
+    }
+}
+/* Torpedoes fly and hit what they meet: 0 when another ship (not us, not the target, not destroyed) is within 1500 of the
+ * line from E to the target at P, or of the target itself. (A test fight: the Garidian Shuttle near the Warbird lost its
+ * shields and weapons a couple of seconds after Worf's torpedoes at the Warbird, and died after the next one.) */
+static uint32_t torp_block(uint32_t pan, int cnt, uint32_t ent, uint32_t T, const float *E, const float *P)
+{
+    float ab[3] = { P[0] - E[0], P[1] - E[1], P[2] - E[2] }, L2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    for (int i = 0; i < cnt; i++) {
+        uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i);
+        if (!gp_ok(s) || s == ent || s == T || *(int32_t *)(uintptr_t)(s + 0x24)) continue;
+        const float *Q = (const float *)(uintptr_t)(s + 0x12c);
+        float aq[3] = { Q[0] - E[0], Q[1] - E[1], Q[2] - E[2] };
+        float t = L2 > 1.0f ? (aq[0] * ab[0] + aq[1] * ab[1] + aq[2] * ab[2]) / L2 : 0; if (t < 0) t = 0; if (t > 1.2f) t = 1.2f;
+        float dx = aq[0] - ab[0] * t, dy = aq[1] - ab[1] * t, dz = aq[2] - ab[2] * t;
+        if (dx * dx + dy * dy + dz * dz < 1500.0f * 1500.0f) return s;
+    }
+    return 0;
+}
 static void v_norm(float *v) { float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-3f) { v[0] /= l; v[1] /= l; v[2] /= l; } }
 /* Twice a second: choose the target and the tactic, set the destination; returns a game function to call (and its
  * arguments) when Worf should fire. */
@@ -1241,7 +1278,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
 {
     uint32_t o2 = g_obj[1].base; int32_t tick = *(int32_t *)(uintptr_t)(o2 + 0x69554);
     static int32_t next, last_ph, last_tp; static int mode, our_last;
-    static struct { uint32_t obj; int weap; float pos[3], vel[3]; } trk[16]; static int ntrk;
+    static struct { uint32_t obj; int weap, sh, seen; float pos[3], vel[3]; } trk[16]; static int ntrk;
     *nargs = 0;
     if (!(tick - next >= 0 || next - tick > 3000)) return 0;
     next = tick + 150;
@@ -1250,6 +1287,19 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     uint32_t ent = *(uint32_t *)(uintptr_t)(pan + 0xc);
     int deleg = gp_ok(ent) && *(uint8_t *)(uintptr_t)(ui + 0x75) && *(uint8_t *)(uintptr_t)(o2 + 0x120d95);
     SHIPST me; ship_stat(ent, &me);
+    {   /* diagnostics, every ~10 s: each weapon/shield record of the Enterprise (name, charge, capacity, design), so the
+         * phaser banks and their arcs can be read off, and the game's frame count over that time (shield recharge per tick
+         * against frames per tick: if the recharge follows the frames, the uncapped frame rate speeds it up) */
+        static int32_t lt; static unsigned lf;
+        if (tick - lt >= 3000 || lt - tick > 3000) {
+            uint32_t so = *(uint32_t *)(uintptr_t)(ent + 0x564), arr = gp_ok(so) ? *(uint32_t *)(uintptr_t)(so + 0x20) : 0; int n = gp_ok(so) ? *(int32_t *)(uintptr_t)(so + 0x24) : 0;
+            LOG("systems at tick %d (%u frames in %d ticks):", tick, g_wide_frames - lf, tick - lt);
+            for (int i = 0; gp_ok(arr) && i < n && i < 40; i++) { const uint8_t *r = (const uint8_t *)(uintptr_t)(arr + i * 0x9c);
+                LOG(" [%d %.24s %d/%d/%d]", i, (const char *)r, *(const int32_t *)(r + 0x30), *(const int32_t *)(r + 0x34), *(const int32_t *)(r + 0x38)); }
+            LOG("\n"); lt = tick; lf = g_wide_frames;
+        }
+    }
+    { static int our_w = -1; if (our_w >= 0 && me.weap < our_w - 2) LOG("fire: Enterprise fired (weapons %d -> %d) at %08x, tick %d\n", our_w, me.weap, *(uint32_t *)(uintptr_t)(ent + 0x548), tick); our_w = me.weap; }
     int hit = our_last && me.cur < our_last - 5; our_last = me.cur;
     /* the ships: who is attacking us */
     int cnt = *(int32_t *)(uintptr_t)pan; if (cnt < 0 || cnt > 16) cnt = 0;
@@ -1264,14 +1314,24 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         int k = -1; for (int j = 0; j < ntrk; j++) if (trk[j].obj == s) k = j;
         const float *p = (const float *)(uintptr_t)(s + 0x12c);
         int fired = k >= 0 && st.weap < trk[k].weap - 2;
+        if (fired) LOG("fire: ship %08x fired (weapons %d -> %d) at %08x%s, tick %d\n", s, trk[k].weap, st.weap,
+                       *(uint32_t *)(uintptr_t)(s + 0x548), *(uint32_t *)(uintptr_t)(s + 0x548) == ent ? " (us)" : "", tick);
         float vel[3] = {0};
         if (k >= 0) for (int a = 0; a < 3; a++) vel[a] = p[a] - trk[k].pos[a];
         int was = 0; for (int j = 0; j < nseen; j++) was |= hostile_seen[j] == s;
         /* attacking: armed, aiming at us, and firing (or our shields dropping with no other ship aiming at us); a disarmed
          * ship drops out */
-        if (st.wcap > 0 && (was || (*(uint32_t *)(uintptr_t)(s + 0x548) == ent && (fired || (hit && naim == 1))))) hs[nh++] = s;
+        /* A hit is blamed on a lone aimer only when it is close (phaser range): a shuttle drifting at us from far away while
+         * someone else shoots is not hostile. A ship already flagged stays so only while it still aims at us. */
+        int aims = *(uint32_t *)(uintptr_t)(s + 0x548) == ent;
+        float dd[3] = { p[0] - ((const float *)(uintptr_t)(ent + 0x12c))[0], p[1] - ((const float *)(uintptr_t)(ent + 0x12c))[1], p[2] - ((const float *)(uintptr_t)(ent + 0x12c))[2] };
+        int closeby = sqrtf(dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2]) < 6500.0f;
+        if (st.wcap > 0 && ((was && aims) || (aims && (fired || (hit && naim == 1 && closeby))))) {
+            if (!was) LOG("hostile: %08x flagged (%s)\n", s, fired ? "its weapons fired" : "blamed for a hit");
+            hs[nh++] = s;
+        }
         if (k < 0 && ntrk < 16) k = ntrk++;
-        if (k >= 0) { trk[k].obj = s; trk[k].weap = st.weap; if (vel[0] || vel[1] || vel[2]) memcpy(trk[k].vel, vel, sizeof vel); memcpy(trk[k].pos, p, 12); }
+        if (k >= 0) { trk[k].obj = s; if (trk[k].seen && st.cur < trk[k].sh - 5) LOG("damage: ship %08x shields %d -> %d, tick %d\n", s, trk[k].sh, st.cur, tick); trk[k].weap = st.weap; trk[k].sh = st.cur; trk[k].seen = 1; if (vel[0] || vel[1] || vel[2]) memcpy(trk[k].vel, vel, sizeof vel); memcpy(trk[k].pos, p, 12); }
     }
     memcpy(hostile_seen, hs, nh * 4); nseen = nh;               /* (a ship that left or was destroyed drops out) */
     memcpy(g_hostile, hs, nh * 4); g_nhostile = nh;
@@ -1294,8 +1354,16 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     if (!T) { mode = 0; g_worf_mode = 0; snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: STANDING BY"); return 0; }
     *(uint32_t *)(uintptr_t)(ent + 0x548) = T;
     SHIPST them; ship_stat(T, &them);
+    /* A cloaked target (the game's own test, obj1+0x7ac6f: state +0x110 == 0x4000, kind (+0x15 >> 24) != 2, flag +0x29 & 0x20)
+     * can't be fired at: the phaser routine obj1+0x7743d returns at once, and a torpedo goes off blind (one hit the shuttle).
+     * Worf holds fire until it decloaks. */
+    int cloaked = *(uint32_t *)(uintptr_t)(T + 0x110) == 0x4000 && (*(int32_t *)(uintptr_t)(T + 0x15) >> 24) != 2 &&
+                  (*(uint8_t *)(uintptr_t)(T + 0x29) & 0x20);
+    {   static int was_cloaked; if (cloaked != was_cloaked) { LOG("worf: target %08x %s\n", T, cloaked ? "CLOAKED: holding fire" : "decloaked"); was_cloaked = cloaked; } }
     const float *P = (const float *)(uintptr_t)(T + 0x12c);
     float to[3] = { P[0] - E[0], P[1] - E[1], P[2] - E[2] }; float d = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+    uint32_t blk = torp_block(pan, cnt, ent, T, E, P);
+    {   static uint32_t was_blk; if (blk != was_blk) { if (blk) LOG("worf: ship %08x near the line of fire: holding torpedoes\n", blk); else LOG("worf: line of fire clear\n"); was_blk = blk; } }
     /* our weakest section, and whether it is a fore one */
     int weak = 100, weakfore = 100; for (int i = 0; i < me.nsec; i++) { if (me.sec[i] < weak) weak = me.sec[i]; if (strstr(me.secn[i], "fore") && me.sec[i] < weakfore) weakfore = me.sec[i]; }
     /* EVADE when the shields are under 30%, until they are back over 60%. (A nearly gone fore section used to start it too:
@@ -1313,30 +1381,84 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         for (int a = 0; a < 3; a++) dst[a] = E[a] + aw[a] * 8000.0f;
         *(uint8_t *)(uintptr_t)(ent + 0x1c4) = 1; *spd = 999.0f;
         snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: EVADING, SHIELDS %d%%%s", me.tot, who);
-        if (d < 7000 && tick - last_tp > 900) { last_tp = tick; fn = g_obj[0].base + 0x75e1a; args[0] = ent; args[1] = 0; args[2] = 0; *nargs = 3; }
+        if (!cloaked && !blk && d < 7000 && tick - last_tp > 900) { last_tp = tick; fn = g_obj[0].base + 0x75e1a; args[0] = ent; args[1] = 0; args[2] = 0; *nargs = 3; }
         return fn;
     }
-    /* ATTACK: towards the target's weakest side */
-    int tw = 0; for (int i = 1; i < them.nsec; i++) if (them.sec[i] < them.sec[tw]) tw = i;
-    float side[3] = {0}; const char *sname = "";
-    int k = -1; for (int j = 0; j < ntrk; j++) if (trk[j].obj == T) k = j;
-    if (them.nsec && them.sec[tw] < 90 && k >= 0 && (trk[k].vel[0] || trk[k].vel[1])) {
-        float f[3] = { trk[k].vel[0], trk[k].vel[1], trk[k].vel[2] }; v_norm(f);
-        float r[3] = { f[1], -f[0], 0 }; v_norm(r); const char *n = them.secn[tw];
-        if (strstr(n, "fore")) { memcpy(side, f, 12); sname = "FORE"; }
-        else if (strstr(n, "aft")) { for (int a = 0; a < 3; a++) side[a] = -f[a]; sname = "AFT"; }
-        else if (strstr(n, "starboard")) { memcpy(side, r, 12); sname = "STARBOARD"; }
-        else if (strstr(n, "port")) { for (int a = 0; a < 3; a++) side[a] = -r[a]; sname = "PORT"; }
-        else if (strstr(n, "dorsal")) { side[2] = 1; sname = "DORSAL"; }
-        else if (strstr(n, "ventral")) { side[2] = -1; sname = "VENTRAL"; }
+    /* ATTACK, turning to bring each side to bear in turn. The Enterprise's phaser arrays are Fore (125), Dorsal and Ventral
+     * (90 each), Aft, Port and Starboard (50 each); its shields are in eight sections. Steering straight at the target kept
+     * the same side towards it the whole fight: in the log only the Fore and Ventral arrays ever fired (Dorsal never) and
+     * the Warbird's hits all landed on the Ventral fore shield (800 to 0, then through to the systems) while the other seven
+     * sections stayed full. So each half second Worf scores the four sides (FORE, PORT, STARBOARD, AFT; with the target above
+     * or below, the Dorsal or Ventral array and shields count for every side): the charge of the arrays that bear from that
+     * side and the strength of the shields on it, sticks with his side for a while, and leaves it at once when its shields
+     * fail. He steers so that side faces the target (the heading at right angles to it for PORT/STARBOARD, away for AFT)
+     * while holding the chosen range, and fires when the side is round and its arrays are charged. */
+    enum { F_FORE, F_PORT, F_STBD, F_AFT };
+    static const char *fname[4] = { "FORE", "PORT", "STARBOARD", "AFT" };
+    static int face = F_FORE, face_since; static float Eprev[3]; static int have_prev;
+    float rng = g_range_close ? RANGE_CLOSE : RANGE_OPTIMAL;
+    float tu[3] = { to[0], to[1], to[2] }; v_norm(tu);
+    int up = tu[2] > 0.15f, down = tu[2] < -0.15f;                     /* target above / below us */
+    const char *vert = up ? "dorsal" : down ? "ventral" : NULL;
+    int bank_c[4], bank_d[4], sh_c[4], sh_d[4];
+    for (int f = 0; f < 4; f++) {
+        int c, dd; bank_c[f] = bank_d[f] = sh_c[f] = sh_d[f] = 0;
+        static const char *bank_w[4] = { "fore phaser", "port phaser", "starboard phaser", "aft phaser" };
+        sys_sum(ent, bank_w[f], NULL, &c, &dd); bank_c[f] += c; bank_d[f] += dd;
+        if (vert) { char w[32]; snprintf(w, sizeof w, "%s phaser", vert); sys_sum(ent, w, NULL, &c, &dd); bank_c[f] += c; bank_d[f] += dd; }
+        if (f == F_FORE) { sys_sum(ent, vert ? vert : "fore", vert ? "fore shield" : "shield", &c, &dd); sh_c[f] += c; sh_d[f] += dd; }
+        if (f == F_AFT) { sys_sum(ent, vert ? vert : "aft", vert ? "aft shield" : "shield", &c, &dd); sh_c[f] += c; sh_d[f] += dd;
+                          sys_sum(ent, "engineering hull shield", NULL, &c, &dd); sh_c[f] += c; sh_d[f] += dd; }
+        if (f == F_PORT || f == F_STBD) { sys_sum(ent, f == F_PORT ? "nacelle port shield" : "nacelle starboard shield", NULL, &c, &dd); sh_c[f] += c; sh_d[f] += dd;
+                                          sys_sum(ent, "lateral shield", NULL, &c, &dd); sh_c[f] += c; sh_d[f] += dd; }
     }
-    for (int a = 0; a < 3; a++) dst[a] = P[a] + side[a] * 2500.0f;
+    /* Strafing runs. Tried first: any side with charged arrays turned to the target and fired. But the game only ever
+     * fired with the bow towards the target (a test fight: dozens of calls broadside or stern-on with those arrays full,
+     * none used any charge), so: FORE to fire, once the Fore array is charged and the fore shields hold; between volleys,
+     * while it recharges, the side whose shields are strongest is turned to the target instead. */
+    int score[4], best = face;
+    int fore_ready = bank_d[F_FORE] > 0 && bank_c[F_FORE] * 100 >= bank_d[F_FORE] * 75;
+    for (int f = 0; f < 4; f++) {
+        int shp = sh_d[f] ? sh_c[f] * 100 / sh_d[f] : 0;
+        score[f] = shp;
+        if (f == F_FORE) score[f] = (fore_ready || them.tot < 10) && shp >= 30 && !cloaked ? 1000 : shp - 40;
+    }
+    {   int cur_sh = sh_d[face] ? sh_c[face] * 100 / sh_d[face] : 0;
+        for (int f = 0; f < 4; f++) if (score[f] > score[best]) best = f;
+        int held = tick - face_since;
+        if (best != face && (best == F_FORE || face == F_FORE && last_ph > face_since || cur_sh < 30 || (held > 1500 && score[best] > score[face] + 15))) {
+            LOG("worf: turning %s -> %s (scores fore %d port %d stbd %d aft %d; %s shields %d%%)\n", fname[face], fname[best],
+                score[0], score[1], score[2], score[3], fname[face], cur_sh);
+            face = best; face_since = tick;
+        }
+    }
+    /* the heading that puts the chosen side towards the target, bent in or out to hold the range */
+    float h[3];
+    if (face == F_FORE) { h[0] = tu[0]; h[1] = tu[1]; h[2] = tu[2]; }
+    else if (face == F_AFT) { h[0] = -tu[0]; h[1] = -tu[1]; h[2] = -tu[2]; }
+    else if (face == F_STBD) { h[0] = -tu[1]; h[1] = tu[0]; h[2] = 0; }   /* starboard of h is (h1, -h0): the target */
+    else { h[0] = tu[1]; h[1] = -tu[0]; h[2] = 0; }
+    v_norm(h);
+    float bend = (d - rng) / 2500.0f; if (bend > 0.8f) bend = 0.8f; if (bend < -0.8f) bend = -0.8f;
+    if (face != F_FORE && face != F_AFT) for (int a = 0; a < 3; a++) h[a] += tu[a] * bend;
+    else if (face == F_AFT && d > rng + 1500) for (int a = 0; a < 3; a++) h[a] += tu[a] * 1.5f;   /* AFT but too far: close in first */
+    v_norm(h);
+    for (int a = 0; a < 3; a++) dst[a] = E[a] + h[a] * 3000.0f;
     *(uint8_t *)(uintptr_t)(ent + 0x1c4) = 1;
-    *spd = d > 6000 ? 999.0f : d > 3000 ? 600.0f : 300.0f;
-    if (*sname) snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: ATTACKING %s SHIELD%s", sname, who);
-    else snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: ATTACKING%s", who);
-    if (d < 6500 && tick - last_ph > 450) { last_ph = tick; fn = g_obj[0].base + 0x7743d; args[0] = ent; *nargs = 1; }
-    else if (them.tot < 35 && d < 9000 && tick - last_tp > 900) { last_tp = tick; fn = g_obj[0].base + 0x75e1a; args[0] = ent; args[1] = 0; args[2] = 0; *nargs = 3; }
+    *spd = d > rng + 3000 ? 999.0f : 400.0f;
+    /* round yet? our own movement over the last half second against the heading wanted */
+    int round = 0;
+    if (have_prev) { float mv[3] = { E[0] - Eprev[0], E[1] - Eprev[1], E[2] - Eprev[2] };
+                     if (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2] > 1.0f) { v_norm(mv); round = mv[0] * h[0] + mv[1] * h[1] + mv[2] * h[2] > 0.8f; } }
+    memcpy(Eprev, E, 12); have_prev = 1;
+    snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: ATTACKING, %s TO TARGET%s", fname[face], who);
+    if (cloaked) snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: TARGET CLOAKED%s", who);
+    /* fire when round and the arrays on this side are charged (75%), or to finish a target whose shields are nearly gone */
+    int charged = face == F_FORE && bank_d[face] > 0 && (bank_c[face] * 100 >= bank_d[face] * 75 || (them.tot < 10 && bank_c[face] * 100 >= bank_d[face] * 30));
+    if (!cloaked && charged && round && d < 6500 && tick - last_ph > 300) {
+        LOG("worf: firing phasers, %s to target (arrays %d/%d), range %.0f, target shields %d%%\n", fname[face], bank_c[face], bank_d[face], d, them.tot);
+        last_ph = tick; fn = g_obj[0].base + 0x7743d; args[0] = ent; *nargs = 1; }
+    else if (!cloaked && !blk && them.tot < 35 && d < 9000 && tick - last_tp > 900) { last_tp = tick; fn = g_obj[0].base + 0x75e1a; args[0] = ent; args[1] = 0; args[2] = 0; *nargs = 3; }
     return fn;
 }
 /* Reads from the game's memory by the display thread: the game may free or move a DPMI block at any moment, so these go
@@ -1444,35 +1566,55 @@ static void targets_draw(uint32_t *px)
     GdiFlush();
     for (int y = 0; y < h; y++) for (int x = 0; x < TL_W; x++) px[(TL_Y0 + y) * 640 + TL_X0 + x] = bits[y * TL_W + x] & 0xFFFFFF;
 }
-/* TACTICS button, in the wide tactical layout left of the game's PHASERS / BOTH / TORPEDOES buttons (picture x 320-419,
- * y 249-294, empty there), while DELEGATE is on: what Worf is doing (ATTACK, EVADE, STAND BY with no target) and whether he
- * decides (AUTO, blue) or follows the captain's order (gold). A click cycles AUTO -> ATTACK -> EVADE -> AUTO. */
-enum { TB_X = 320, TB_Y = 249, TB_W = 100, TB_H = 46 };
+/* Tactics buttons, in the wide tactical layout left of the game's PHASERS / BOTH / TORPEDOES buttons (picture x 320-419,
+ * y 249-294, empty there), while DELEGATE is on. Top row: AUTO (Worf decides, blue), EVADE, ATTACK (the captain's order,
+ * gold). Bottom row: the range Worf keeps from his target while attacking: OPTIMAL (the default) or CLOSE. The mode he is
+ * actually in shows in the target list's message line. */
+enum { TB_X = 320, TB_Y = 249, TB_W = 100, TB_H = 46, TB_RH = 21 };
+static const struct { int x0, x1, row; } g_tb[5] = {    /* AUTO, EVADE, ATTACK, OPTIMAL, CLOSE */
+    { 0, 28, 0 }, { 30, 63, 0 }, { 65, 100, 0 }, { 0, 49, 1 }, { 51, 100, 1 } };
 static int tactic_shown(void) { return g_layout == 2 && g_tactical && g_worf_on && g_tl_ent; }
+static int tactic_hit(int x, int y)                     /* which of the five buttons is at the picture position, -1 none */
+{
+    if (x < TB_X || x >= TB_X + TB_W || y < TB_Y || y >= TB_Y + TB_H) return -1;
+    int lx = x - TB_X, ly = y - TB_Y, row = ly >= TB_H - TB_RH ? 1 : ly < TB_RH ? 0 : -1;
+    for (int i = 0; row >= 0 && i < 5; i++) if (g_tb[i].row == row && lx >= g_tb[i].x0 && lx < g_tb[i].x1) return i;
+    return -1;
+}
 static int tactic_click(int x, int y, uint32_t buttons)
 {
     static uint32_t last; int edge = (buttons & 1) && !(last & 1); last = buttons;
     if (!tactic_shown() || x < TB_X || x >= TB_X + TB_W || y < TB_Y || y >= TB_Y + TB_H) return 0;
-    if (edge) { g_tactic_force = (g_tactic_force + 1) % 3; LOG("tactics: %s\n", g_tactic_force == 1 ? "ATTACK (ordered)" : g_tactic_force == 2 ? "EVADE (ordered)" : "AUTO"); }
+    int b = tactic_hit(x, y);
+    if (edge && b >= 0) {
+        if (b == 0) g_tactic_force = 0; else if (b == 1) g_tactic_force = 2; else if (b == 2) g_tactic_force = 1;
+        else g_range_close = b == 4;
+        LOG("tactics: %s, range %s\n", g_tactic_force == 1 ? "ATTACK (ordered)" : g_tactic_force == 2 ? "EVADE (ordered)" : "AUTO", g_range_close ? "CLOSE" : "OPTIMAL");
+    }
     return 1;
 }
 static void tactic_draw(uint32_t *cv)
 {
-    static HDC dc; static uint32_t *bits; static HFONT fs, fb;
+    static HDC dc; static uint32_t *bits; static HFONT fs;
     if (!tactic_shown()) return;
     if (!dc) {
         BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = TB_W; bi.bmiHeader.biHeight = -TB_H;
         bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
         dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
-        fs = menu_font(13, FW_SEMIBOLD, 0); fb = menu_font(19, FW_SEMIBOLD, 0);
+        fs = menu_font(14, FW_SEMIBOLD, 0);
     }
-    int f = g_tactic_force, m = f ? f : g_worf_mode, hov = g_cv_x >= TB_X && g_cv_x < TB_X + TB_W && g_cv_y >= TB_Y && g_cv_y < TB_Y + TB_H;
-    COLORREF blue = RGB(28, 117, 186), gold = RGB(255, 170, 40), fill = f ? gold : blue;
-    if (hov) fill = f ? RGB(255, 205, 110) : RGB(110, 180, 240);
+    static const char *label[5] = { "AUTO", "EVADE", "ATTACK", "OPTIMAL", "CLOSE" };
+    int hov = tactic_hit(g_cv_x, g_cv_y), f = g_tactic_force;
     { RECT all = { 0, 0, TB_W, TB_H }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k); }
-    { RECT t = { 2, 0, TB_W - 2, 14 }; menu_text(dc, fs, f ? "TACTICS: ORDERED" : "TACTICS: AUTO", t, f ? gold : blue, DT_CENTER); }
-    menu_round(dc, 0, 16, TB_W, TB_H, 12, fill, fill);
-    { RECT t = { 2, 16, TB_W - 2, TB_H }; menu_text(dc, fb, m == 1 ? "ATTACK" : m == 2 ? "EVADE" : "STAND BY", t, RGB(0, 0, 0), DT_CENTER | DT_VCENTER | DT_SINGLELINE); }
+    for (int i = 0; i < 5; i++) {
+        int on = i == 0 ? f == 0 : i == 1 ? f == 2 : i == 2 ? f == 1 : i == 3 ? !g_range_close : g_range_close;
+        COLORREF col = on ? (i == 1 || i == 2 ? RGB(255, 170, 40) : RGB(28, 117, 186)) : RGB(40, 44, 56);
+        if (hov == i) col = on ? RGB(255, 205, 110) : RGB(70, 80, 105);
+        int y0 = g_tb[i].row ? TB_H - TB_RH : 0, y1 = y0 + TB_RH;
+        menu_round(dc, g_tb[i].x0, y0, g_tb[i].x1, y1, 8, col, col);
+        RECT t = { g_tb[i].x0, y0, g_tb[i].x1, y1 };
+        menu_text(dc, fs, label[i], t, on ? RGB(0, 0, 0) : RGB(170, 180, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     GdiFlush();
     for (int y = 0; y < TB_H; y++) for (int x = 0; x < TB_W; x++) cv[(TB_Y + y) * 854 + TB_X + x] = bits[y * TB_W + x] & 0xFFFFFF;
 }
@@ -2096,6 +2238,21 @@ static void sstep_settle(CONTEXT *c)
     deliver_pending(c);
 }
 
+/* An instruction that traps to the host by itself (INT, port I/O, CLI/STI/HLT, a segment override or sreg load the host
+ * emulates). With the game thread stopped on one, it may already be on its way into the exception (Windows still reports
+ * the instruction's address): a trap flag set then fires inside the system's 64-bit exception dispatch, where no handler of
+ * ours can take it, and the process dies (0x80000004 at an "unknown" address). No trap is needed there anyway: the
+ * instruction's own exception reaches the host, which delivers what is pending. */
+static int traps_by_itself(uint32_t eip)
+{
+    const uint8_t *ip = (const uint8_t *)(uintptr_t)eip; int j = 0;
+    while (j < 4 && (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0xF2 || ip[j] == 0xF3 || ip[j] == 0x26 || ip[j] == 0x64 || ip[j] == 0x65)) {
+        if (ip[j] == 0x26 || ip[j] == 0x64 || ip[j] == 0x65) return 1;
+        j++; }
+    uint8_t o = ip[j];
+    return o == 0xCD || o == 0xCC || o == 0xCE || (o >= 0xE4 && o <= 0xE7) || (o >= 0xEC && o <= 0xEF) || (o >= 0x6C && o <= 0x6F) ||
+           o == 0xFA || o == 0xFB || o == 0xF4 || o == 0x8E || o == 0x9D || o == 0xCF;
+}
 static DWORD WINAPI timer_thread(LPVOID unused)
 {
     LARGE_INTEGER f, now, next; (void)unused;
@@ -2112,7 +2269,7 @@ static DWORD WINAPI timer_thread(LPVOID unused)
                 else if (now.QuadPart - g_pend_since > f.QuadPart / 1000 && (!g_step_req || now.QuadPart - g_pend_since > f.QuadPart / 100)) {
                     SuspendThread(g_main_thread);
                     CONTEXT cx; cx.ContextFlags = CONTEXT_CONTROL;
-                    if (GetThreadContext(g_main_thread, &cx) && IN_GAME_CODE(cx.Eip)) {
+                    if (GetThreadContext(g_main_thread, &cx) && IN_GAME_CODE(cx.Eip) && !traps_by_itself(cx.Eip)) {
                         cx.EFlags |= 0x100; SetThreadContext(g_main_thread, &cx); g_step_req = 1; g_pend_since = now.QuadPart;
                     }
                     ResumeThread(g_main_thread);
@@ -2685,6 +2842,21 @@ static LONG CALLBACK veh_inner(EXCEPTION_POINTERS *ep)
             if (sreg < 6 && v) { LOG("mov sreg%d, %04x: selector not supported\n", sreg, v); }
         }
     }
+    {   /* string I/O: INSB/INSW/INSD (6C/6D), OUTSB/OUTSW/OUTSD (6E/6F), with REP; flat DS/ES */
+        int j = 0, w16 = 0, rep = 0; while (ip[j] == 0x66 || ip[j] == 0x67 || ip[j] == 0xF3) { if (ip[j] == 0x66) w16 = 1; if (ip[j] == 0xF3) rep = 1; j++; }
+        uint8_t o = ip[j];
+        if (o >= 0x6C && o <= 0x6F && code == EXCEPTION_PRIV_INSTRUCTION) {
+            int in = (o < 0x6E), size = (o & 1) ? (w16 ? 2 : 4) : 1; unsigned port = c->Edx & 0xFFFF;
+            int step = (c->EFlags & 0x400) ? -size : size;
+            uint32_t cnt = rep ? c->Ecx : 1;
+            while (cnt) {
+                if (in) { uint32_t v = io_in(port, size); uint8_t *d = (uint8_t *)(uintptr_t)c->Edi; memcpy(d, &v, size); c->Edi += step; }
+                else { uint32_t v = 0; memcpy(&v, (const uint8_t *)(uintptr_t)c->Esi, size); io_out(port, size, v); c->Esi += step; }
+                cnt--; if (rep) c->Ecx = cnt;
+            }
+            c->Eip += j + 1; return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     {   /* IN / OUT */
         int j = 0, w16 = 0; while (ip[j] == 0x66 || ip[j] == 0x67) { if (ip[j] == 0x66) w16 = 1; j++; }
         uint8_t o = ip[j];
@@ -3033,8 +3205,10 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
          * target chosen in worf_think (none: the call is skipped, he holds fire) */
         uint32_t ship = *(uint32_t *)(uintptr_t)c->Esp;
         if (g_opt.chase && g_tactical) {
-            if (!g_worf_tgt) { c->Eip += 5; return EXCEPTION_CONTINUE_EXECUTION; }
-            if (gp_ok(ship)) *(uint32_t *)(uintptr_t)(ship + 0x548) = g_worf_tgt;
+            /* skipped while the host runs his tactics: the game's AI fires whenever a bank has any charge (small volleys
+             * that kept the banks empty: in the log 4-40 energy each, between the host's charged volleys, doing nothing
+             * against the target's shield recharge); the host fires phasers and torpedoes itself */
+            (void)ship; c->Eip += 5; return EXCEPTION_CONTINUE_EXECUTION;
         }
         c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = g_obj[0].base + 0x67324;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -3189,6 +3363,17 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         deliver_pending(c);
     }
     return r;
+}
+/* Last chance (the vectored handler passed it on, or never saw it): a stray trap is cleared and the game goes on; anything
+ * else is logged with its place, so a crash leaves a line in host.log instead of nothing. */
+static LONG WINAPI last_chance(EXCEPTION_POINTERS *ep)
+{
+    static volatile LONG n;
+    CONTEXT *c = ep->ContextRecord; DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (InterlockedIncrement(&n) <= 20) LOG("last chance: exception %08lx at %08lx esp=%08lx fl=%08lx thread %lu isr_active=%ld step_req=%ld\n",
+        code, c->Eip, c->Esp, c->EFlags, GetCurrentThreadId(), (long)g_isr_active, (long)g_step_req);
+    if (code == EXCEPTION_SINGLE_STEP) { c->EFlags &= ~0x100u; g_step_req = 0; return EXCEPTION_CONTINUE_EXECUTION; }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 static void bad_param(const wchar_t *e, const wchar_t *fn, const wchar_t *file, unsigned line, uintptr_t r)
 {   /* a CRT call got a bad argument: without this handler the process dies silently with 0xC0000409 */
@@ -3469,6 +3654,7 @@ int main(int argc, char **argv)
         p[0] = 0xE9; *(uint32_t *)(p + 1) = (uint32_t)(uintptr_t)stub - (site + 5); p[5] = 0x90; p[6] = 0x90;
     }
     AddVectoredExceptionHandler(1, veh);
+    SetUnhandledExceptionFilter(last_chance);
     start_timer();
     __asm__ volatile ("movl %0, %%esp\n\txorl %%ebp, %%ebp\n\tjmp *%1" :: "r"(stack), "r"(entry) : "memory");
     return 0;
