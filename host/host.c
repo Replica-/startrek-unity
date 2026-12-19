@@ -380,7 +380,7 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1 };
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase, ssaa; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1, 1 };
 /* wide: WIDESCREEN, a 16:9 picture (854x480) with a wider tactical screen; other screens are shown 4:3 in the middle.
  * Default on when the primary monitor is wider than 4:3. */
 /* combat: frame cap for tactical (frames per second, 0 = none), ini only. The host holds each new tactical frame (the game
@@ -407,6 +407,7 @@ static void opt_load(void)
     if (g_opt.combat < 0 || g_opt.combat > 120) g_opt.combat = 0;
     g_opt.turn = GetPrivateProfileIntA("game", "turn_speed", g_opt.turn, g_ini);
     if (g_opt.turn < 25 || g_opt.turn > 400) g_opt.turn = 100;
+    g_opt.ssaa = GetPrivateProfileIntA("video", "view_supersample", g_opt.ssaa, g_ini) != 0;   /* 3D view drawn at 2x the window */
     g_opt.chase = GetPrivateProfileIntA("game", "worf_tactics", g_opt.chase, g_ini) != 0;   /* Worf's tactics (worf_think) */
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
@@ -420,7 +421,7 @@ static void opt_save(void)
     OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
     OPT_W("game", "combat_fps_cap", g_opt.combat); OPT_W("game", "turn_speed", g_opt.turn); OPT_W("video", "widescreen", g_opt.wide);
-    OPT_W("game", "worf_tactics", g_opt.chase);
+    OPT_W("game", "worf_tactics", g_opt.chase); OPT_W("video", "view_supersample", g_opt.ssaa);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -2569,7 +2570,9 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         /* the 3D renderer is being set up (obj1+0x8a6cf): with WIDESCREEN, the tactical view (320x220) goes to the host's buffer */
         uint32_t o2 = g_obj[1].base; uint32_t *rw = (uint32_t *)(uintptr_t)(o2 + 0x1214c4), *rh = (uint32_t *)(uintptr_t)(o2 + 0x1214c8);
         if (g_opt.wide && *rw == 0x140 && *rh == 0xdc) {
-            float k = g_out_k; if (k < 1.0f) k = 1.0f; if (k > 3.0f) k = 3.0f; if (k * WV_W > WBUF_P) k = (float)WBUF_P / WV_W;
+            /* drawn at twice the window's scale (at least 2x, at most the buffer's 2048 wide) and filtered down on display:
+             * smoother edges and textures than drawing at the window's own scale */
+            float k = g_out_k; if (k < 1.0f) k = 1.0f; k *= g_opt.ssaa ? 2.0f : 1.0f; if (k < 2.0f) k = 2.0f; if (k * WV_W > WBUF_P) k = (float)WBUF_P / WV_W;
             g_wide_w = (int)(WV_W * k) & ~3; g_wide_h = (int)(WV_H * k) & ~3;
             *rw = g_wide_w; *rh = g_wide_h; *(uint32_t *)(uintptr_t)(o2 + 0x1214c0) = WBUF_P;
             *(uint32_t *)(uintptr_t)(o2 + 0x1214ac) = (uint32_t)(uintptr_t)g_wbuf; g_wide_on = 1;
@@ -2760,6 +2763,9 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             AcquireSRWLockExclusive(&g_wide_lock);
             for (int y = 0; y < H; y++) memcpy(g_wshow + y * WBUF_P, g_wbuf + y * WBUF_P, W);
             g_wide_frames++; ReleaseSRWLockExclusive(&g_wide_lock);
+            {   static DWORD t0; static unsigned n0; DWORD now = GetTickCount();       /* the 3D view's frame rate, now and then */
+                if (!t0) { t0 = now; n0 = g_wide_frames; }
+                else if (now - t0 >= 10000) { LOG("tactical view: %.1f fps at %dx%d\n", (g_wide_frames - n0) * 1000.0 / (now - t0), W, H); t0 = now; n0 = g_wide_frames; } }
             for (int y = 0; y < H; y++) memset(g_wbuf + y * WBUF_P, 0, W);
             /* The game has just cleared its own (small) view and drawn the stars there. The wide view has the same scale, so a
              * star keeps its offset from the middle; the stars are repeated every 320 pixels to fill the wider sides. */

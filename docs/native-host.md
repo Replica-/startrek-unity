@@ -398,7 +398,9 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   - The 3D renderer is set up by obj1+0x8a6cf from the view block at obj2+0x7838c (x0, y0, x1, y1, width, height, offset; the
     tactical split view is 319,23 320x220, FULL is 0,19 641x278): buffer base 0x1214ac = back buffer [0x1534c] + offset, pitch
     0x1214c0 (640), size 0x1214c4 x 0x1214c8; the depth buffer is sized from those. An INT3 on its call to obj1+0xacc68 points the
-    320x220 view at a host buffer (pitch 2048) at 534x220 times the window scale (up to 3x).
+    320x220 view at a host buffer (pitch 2048) at 534x220 times twice the window scale (supersampled, at least 2x, at
+    most 2048 wide; `[video] view_supersample=0` for the window scale), filtered down on display: smoother edges and
+    textures, at the same frame rate in tests (about 60 fps at 2048x840 and at 1068x440). Logged every 10 s.
   - obj1+0xa99b4(fov): focal length = half the view width / tan(fov/2), fov in 1/16384 turns (0xaab = 60 degrees); the vertical
     scale follows the height, so a wider view would stretch. The host's INT3 there widens the angle instead (88 degrees at 534
     wide), which keeps the original scale and shows more to the sides.
