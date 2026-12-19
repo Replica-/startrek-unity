@@ -466,3 +466,42 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   tactical frame's INT3 (obj1+0x729d3) the host runs the same routine with its factor (`mov [0x77b00], imm32`) patched to the
   step it wants (0.84 per notch), returning to the INT3, then sets range, cells, marker size and line value exactly. Test step
   `ms:Z:n` (n notches, + closer).
+
+## Save / load and AUTO-SAVE
+
+- **The game's own saves work in the host** (tested headless): Esc pause panel, SAVE, a slot, Enter writes
+  `game\STTNG\SAVEGAME\savegame.<n>` (about 15 KB) and `savegame.idx`; LOAD and a click on a slot reads it back, fades out and
+  carries on (bridge, 40 s with no fault). Nine slots.
+- How the game does it (ADMINMNU.CPP, the start of obj1): `save(slot)` at obj1+0x265 (cdecl; slot 0-8 writes
+  `savegame.<slot+1>`, -1 writes `savegame.0`), `load(slot)` at obj1+0x81. `savegame.0` is the new-game copy: written at
+  start-up when it is missing (obj1+0x329f), loaded by NEW. `savegame.idx` is the nine slot names, 9 x 31 bytes (30 characters
+  each), written by every save from the table at the first of nine pointers at obj2+0x99508. That table belongs to the pause
+  panel: allocated and read from `savegame.idx` when the panel opens, freed when it closes, the pointers left behind.
+- When `savegame.idx` exists the game opens its pause panel by itself at start-up (obj1+0x52014), so you can load.
+- The empty `savegame.0` found before (0 bytes, 18 Dec) came from the `STTNG_HOST_NOSAVE` test hook: it also refused the C
+  library's reopen of the file being written, and the game never rewrites a `savegame.0` that exists. The hook now hides
+  read-only opens only, and the empty file was removed (the game wrote a proper one at the next start).
+- **AUTO-SAVE** (`[game] autosave` = minutes of play, default 10, 0 = off; `autosave_slots` 1-4, default 3; also an
+  AUTO-SAVE item on the OPTIONS panel: OFF / 5 / 10 / 15 / 30 MIN). The host calls the game's `save(slot)` itself:
+  - where: the game's UI event loop (obj1+0xbe4d) runs one pass per event; the INT3 is on its call of obj1+0x2bc19 at the top of
+    a pass (obj1+0xc13e). A save is made only when that loop is the outermost one, a main screen such as the bridge, where Esc
+    would open the pause panel (the bridge's Esc handler obj1+0x50fac opens it with no conditions): no return address up the
+    EBP chain inside the loop function. A menu or dialog runs a nested loop, so no save then. Also not while tactical, the
+    game's pause panel or the options panel is up. The host calls save from the INT3 and returns to it, as Worf's code does.
+  - when: after `autosave` minutes of play, counted by the presenter while neither panel is up. A pass happens only when an
+    event arrives, so a due save waits for the next input or game event (a few seconds at most in the tests).
+  - slots: the last `autosave_slots` of the nine (3: slots 7, 8, 9), named `AUTO 19 Dec 17:10`; these names show in the game's
+    LOAD list. Empty slots first, then the oldest file. A slot whose name the host did not write (no `AUTO ` prefix) is a
+    player's save and is never overwritten; if all of them are, no auto-save (logged).
+  - names: because the game's name table may be freed memory, the host loads `savegame.idx` from disk into a table of its own
+    (the game's defaults "Save Game n" when there is none), points the nine pointers at it for the save and puts the game's
+    pointers back afterwards. (Writing into the game's table corrupted it: the save's own file buffers reused that memory.)
+  - feedback: "AUTO-SAVED SLOT n" in the top-right corner of the picture for 3 s.
+- Tested headless: forced and timed (1 minute) auto-saves on the bridge; rotation 7, 8, then 7 again with a player's save in
+  slot 9 left alone; names of the other slots kept; a request while the pause panel was up waited until it closed; an auto
+  slot loaded from the game's LOAD list after a restart. Not tested: auto-saves on an away mission (expected to work the same
+  way if its screen runs the outermost UI loop; check the log for `autosave:` lines), and loading a save made in a different
+  place than where the load is done.
+- Test helpers: script steps `ms:P:` (wait for the game's pause panel, pressing Esc every 5 s; later times count from then)
+  and `ms:V:` (auto-save at the next chance); `STTNG_HOST_ASLOG=1` (log the slot names after each auto-save);
+  `STTNG_HOST_COUNTBT=1` with `STTNG_HOST_COUNT` (log the return addresses up the EBP chain on the first hits).

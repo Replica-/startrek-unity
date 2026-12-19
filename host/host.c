@@ -218,7 +218,9 @@ static int dos21(CONTEXT *c)
         SET_AX(c, new_handle(h)); CF_CLEAR(c); return 1; }
     case 0x3D: { char hp[260]; const char *d = (const char *)(uintptr_t)c->Edx; unsigned mode = c->Eax & 7;
         if (host_path(d, hp, sizeof hp)) { CF_SET(c); SET_AX(c, 3); return 1; }
-        if (getenv("STTNG_HOST_NOSAVE") && strstr(hp, "avegame.")) {   /* test hook: pretend there is no saved game (new game, intro movies) */
+        if (getenv("STTNG_HOST_NOSAVE") && mode == 0 && strstr(hp, "avegame.")) {   /* test hook: pretend there is no saved game (new game,
+                                                 intro movies). Reads only: the C library reopens a file it creates for writing, and
+                                                 refusing that left an empty savegame.0 (the game then never rewrites it). */
             LOG("  open \"%s\" -> hidden (STTNG_HOST_NOSAVE)\n", d); CF_SET(c); SET_AX(c, 2); return 1; }
         if (strstr(hp, "HMI") || strstr(hp, "hmi")) {            /* HMI .386 drivers run in their own segments: not loadable here */
             const char *base = strrchr(hp, '\\'); base = base ? base + 1 : hp;
@@ -380,7 +382,9 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase, ssaa; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1, 1 };
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase, ssaa, asave, aslots; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1, 1, 10, 3 };
+/* asave: AUTO-SAVE interval in minutes of play (0 = off); aslots: how many of the game's 9 save slots it rotates through,
+ * counted from the last (3: slots 9, 8, 7). See autosave_pick. */
 /* wide: WIDESCREEN, a 16:9 picture (854x480) with a wider tactical screen; other screens are shown 4:3 in the middle.
  * Default on when the primary monitor is wider than 4:3. */
 /* combat: frame cap for tactical (frames per second, 0 = none), ini only. The host holds each new tactical frame (the game
@@ -409,6 +413,10 @@ static void opt_load(void)
     if (g_opt.turn < 25 || g_opt.turn > 400) g_opt.turn = 100;
     g_opt.ssaa = GetPrivateProfileIntA("video", "view_supersample", g_opt.ssaa, g_ini) != 0;   /* 3D view drawn at 2x the window */
     g_opt.chase = GetPrivateProfileIntA("game", "worf_tactics", g_opt.chase, g_ini) != 0;   /* Worf's tactics (worf_think) */
+    g_opt.asave = GetPrivateProfileIntA("game", "autosave", g_opt.asave, g_ini);
+    if (g_opt.asave < 0 || g_opt.asave > 120) g_opt.asave = 10;
+    g_opt.aslots = GetPrivateProfileIntA("game", "autosave_slots", g_opt.aslots, g_ini);
+    if (g_opt.aslots < 1 || g_opt.aslots > 4) g_opt.aslots = 3;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
     {   int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
@@ -422,6 +430,7 @@ static void opt_save(void)
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
     OPT_W("game", "combat_fps_cap", g_opt.combat); OPT_W("game", "turn_speed", g_opt.turn); OPT_W("video", "widescreen", g_opt.wide);
     OPT_W("game", "worf_tactics", g_opt.chase); OPT_W("video", "view_supersample", g_opt.ssaa);
+    OPT_W("game", "autosave", g_opt.asave); OPT_W("game", "autosave_slots", g_opt.aslots);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -666,6 +675,8 @@ static void menu_open(int on); static int menu_pointer(int px, int py, uint32_t 
 enum { MAP_GAME, MAP_VIEW, MAP_HOST, MAP_BTN };         /* WIDESCREEN layout (below): who draws the pointer at a picture position
                                                            (MAP_BTN: the game gets the pointer, the host draws it) */
 static int wide_map(int x, int y, int *gx, int *gy); static volatile int g_cv_x, g_cv_y;
+static volatile int g_pause_shown, g_pause_hover;
+static volatile LONG g_as_now;                /* testing (script "ms:V:"): auto-save at the next chance, whatever the interval */
 static uint32_t g_tl_ent; static int sread(uint32_t a, void *dst, uint32_t n); static uint32_t sread32(uint32_t a); static uint32_t targets_current(void);
 static void input_script(void)
 {
@@ -686,11 +697,23 @@ static void input_script(void)
             }
             t0 = GetTickCount() - ms;
         }
+        if (kind == 'P') {                          /* "ms:P:": wait for the game's pause panel (pressing Esc every 5 s), then
+                                                       count later times from here */
+            if (!g_pause_shown) {
+                static DWORD lastk; static int down; DWORD now = GetTickCount();
+                if (!lastk) lastk = now;
+                if (!down && now - lastk > 5000) { lastk = now; down = 1; key_push(0x01); }
+                else if (down && now - lastk > 200) { down = 0; key_push(0x81); }
+                break;
+            }
+            t0 = GetTickCount() - ms; LOG("script: pause panel up\n");
+        }
         sp += n;
         if (kind == 'k') { sscanf(sp, "%x:%d%n", &a, &b, &n); if (a > 0xFF) key_push(0xE0); key_push((uint8_t)((a & 0xFF) | (b ? 0 : 0x80))); }
         else if (kind == 'w') { sscanf(sp, "%d%n", &a, &n); wig_until = GetTickCount() + a; }
         else if (kind == 'c') { unsigned fn = 0, arg = 0; sscanf(sp, "%x:%x%n", &fn, &arg, &n); g_call_fn = g_obj[0].base + fn; g_call_arg = g_obj[1].base + arg; g_call_pend = 1; }
         else if (kind == 'o') { menu_open(!g_paused); n = 0; }
+        else if (kind == 'V') { g_as_now = 1; n = 0; }   /* "ms:V:": auto-save at the next chance (testing) */
         else if (kind == 'd') {                     /* "ms:d:": dump obj2 and the DPMI blocks (0x30000000 up) to STTNG_HOST_DUMPDIR */
             n = 0; const char *dd = getenv("STTNG_HOST_DUMPDIR"); char fn[MAX_PATH];
             snprintf(fn, sizeof fn, "%s\\mem_%u.bin", dd ? dd : ".", ms);
@@ -706,7 +729,7 @@ static void input_script(void)
                 LOG("dumped %s: obj2 %u bytes, then 0x30000000-0x%08x\n", fn, g_obj[1].vsize, g_dpmi_next);
             }
         }
-        else if (kind == 'T' || kind == 'U') n = 0;
+        else if (kind == 'T' || kind == 'U' || kind == 'P') n = 0;
         else if (kind == 'R') {                     /* "ms:R:": click the first red marker in the tactical grid (testing target selection) */
             n = 0; int fx = -1, fy = -1;
             for (int y = 22; y < 268 && fx < 0; y++) for (int x = 2; x < 298; x++) {
@@ -823,7 +846,7 @@ static void disp_window_scale(HWND h, int k)
 }
 /* ---- Options panel (OPTIONS on the game's Esc panel), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
  * with a blue LCARS border and blue rounded items, grey buttons with pale yellow labels below. 640x480 coordinates. ---- */
-enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_COMBAT, OB_QUIT, OB_RESUME, OB_WIDE };
+enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_COMBAT, OB_QUIT, OB_RESUME, OB_WIDE, OB_ASAVE };
 static struct { RECT r; int id; } g_ob[16]; static int g_nob;
 static int g_menu_hover;
 static uint32_t g_ovl[640 * 480];                      /* the panel, 0xFF00FF where the game shows through */
@@ -907,8 +930,10 @@ static void menu_render(void)
     menu_round(dc, SX0 + 10, SY0 + 10, SX1 - 10, SY1 - 50, 34, lb, lb);
     menu_round(dc, SX0 + 22, SY0 + 22, SX1 - 22, SY1 - 30, 22, RGB(0, 0, 0), RGB(0, 0, 0));
     { RECT cut = { SX0 + 22, SY1 - 80, SX1 - 22, SY1 - 50 }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &cut, k); DeleteObject(k); }
-    { RECT t = { SX0 + 30, SY0 + 30, SX1 - 30, SY0 + 76 }; menu_text(dc, fbig, "DISPLAY", t, lb, DT_CENTER); }
-    { RECT t1 = { SX0 + 30, SY0 + 82, SX1 - 30, SY0 + 102 }, t2 = { SX0 + 30, SY0 + 104, SX1 - 30, SY0 + 124 };
+    { RECT t = { SX0 + 30, SY0 + 24, SX1 - 30, SY0 + 66 }; menu_text(dc, fbig, "DISPLAY", t, lb, DT_CENTER); }
+    { char as[40]; if (g_opt.asave) snprintf(as, sizeof as, "AUTO-SAVE %d MIN", g_opt.asave); else snprintf(as, sizeof as, "AUTO-SAVE OFF");
+      int cx = (SX0 + SX1) / 2; menu_lcars(dc, fitem, OB_ASAVE, cx - 120, SY0 + 112, cx + 120, as, g_opt.asave != 0, g_menu_hover == OB_ASAVE); }
+    { RECT t1 = { SX0 + 30, SY0 + 66, SX1 - 30, SY0 + 86 }, t2 = { SX0 + 30, SY0 + 86, SX1 - 30, SY0 + 106 };
       menu_text(dc, ftitle, "ESC or RESUME: back to the game", t1, RGB(18, 90, 170), DT_CENTER);
       menu_text(dc, ftitle, "ALT+ENTER: fullscreen    CTRL+M: sound on/off", t2, RGB(18, 90, 170), DT_CENTER); }
     char b2[24], b4[24]; RECT cr0 = { 0 };
@@ -983,7 +1008,6 @@ static int tactical_visible(const uint32_t *px)        /* the tactical screen's 
     int ok = 0; for (int i = 0; i < 48; i++) ok += (px[g_tac_sig[i][1] * 640 + g_tac_sig[i][0]] & 0xFFFFFF) == g_tac_rgb[i];
     return ok >= 44;
 }
-static volatile int g_pause_shown, g_pause_hover;
 static volatile int g_ptr_x = 320, g_ptr_y = 240;       /* pointer position in 640x480, kept while the panel takes the input */
 /* The game's own pointer (copied from a capture): its tip is the mouse position. The host draws it over the OPTIONS button
  * and the options panel, which would otherwise hide the game's pointer. 'o' white, 'x' black, '.' transparent. */
@@ -1030,6 +1054,83 @@ static void pause_button_draw(uint32_t *px, int hover)
         GdiFlush(); drawn = hover;
     }
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[(g_pause_btn.top + y) * 640 + g_pause_btn.left + x] = bits[y * W + x] & 0xFFFFFF;
+}
+/* ---- AUTO-SAVE ([game] autosave = minutes of play, 0 off; autosave_slots = 1-4) ----
+ * The game saves only from its Esc pause panel: SAVE, a slot, Enter calls save(slot) at obj1+0x265 (cdecl; slot 0-8 writes
+ * savegame\savegame.<slot+1>; -1 writes savegame.0, the new-game copy made at start-up when it is missing) and that rewrites
+ * savegame\savegame.idx with the nine slot names (31 bytes each, 30 characters at most; name pointers at obj2+0x99508).
+ * The host calls the same function from the game's UI event loop (obj1+0xbe4d, one pass per event; the INT3 is on the call
+ * at obj1+0xc13e at the top of a pass) when that loop is the outermost one: a main screen such as the bridge, where Esc would
+ * open the pause panel (the bridge's Esc handler obj1+0x50fac opens it without conditions). Outermost = no return address
+ * up the EBP chain inside the loop function. Not while tactical, the game's pause panel or the options panel is up.
+ * Slots: the last autosave_slots of the nine (3: slots 7, 8, 9). A slot whose name the host did not write ("AUTO ...") is
+ * left alone; empty slots are used first, then the oldest file. The save shows in the game's LOAD list by its name. */
+#define AS_LOOP_LO 0xbe4du                    /* the UI loop function, obj1 offsets */
+#define AS_LOOP_HI 0xc63au
+#define AS_SITE    0xc13eu                    /* its call of obj1+0x2bc19 at the top of each pass */
+static int g_as_patched; static uint32_t g_as_target;
+static volatile DWORD g_as_toast_until; static volatile int g_as_toast_slot;
+static volatile DWORD g_as_play;              /* ms of play since the last auto-save or start-up (presenter: time shown
+                                                 with neither the game's pause panel nor the options panel up) */
+static int autosave_outermost(uint32_t bp)
+{
+    uint32_t o1 = g_obj[0].base, lo = g_obj[1].base, hi = g_obj[1].base + g_obj[1].vsize;   /* the game's stack is in obj2 */
+    for (int k = 0; k < 64; k++) {
+        if (bp < lo || bp + 0x14 > hi) return k > 0;                   /* past the first frame: nothing above */
+        uint32_t ret = *(uint32_t *)(uintptr_t)(bp + 0x10) - o1, up = *(uint32_t *)(uintptr_t)bp;
+        if (ret >= AS_LOOP_LO && ret < AS_LOOP_HI) return 0;           /* inside another UI loop: a menu or dialog */
+        if (ret >= g_obj[0].vsize || up <= bp) { static int told; if (!told++) LOG("autosave: EBP chain not followed at depth %d (ret obj1+%x)\n", k, ret); return 0; }
+        bp = up;
+    }
+    return 0;
+}
+static char g_as_tab[9 * 31];                 /* the slot names save() writes to savegame.idx during an auto-save */
+static uint32_t g_as_ptrs[9];                 /* the game's own name pointers, put back afterwards */
+static void autosave_names(void)
+{   /* save() writes the 279-byte name table (9 x 31) at the first of nine pointers (obj2+0x99508) to savegame.idx. That table
+     * is the pause panel's: it is allocated and read from savegame.idx when the panel opens and freed when it closes, the
+     * pointers left behind. So the host loads savegame.idx into a table of its own (the game's defaults when there is none),
+     * points the game at it for the save and restores the pointers afterwards (autosave_restore). */
+    uint32_t *pp = (uint32_t *)(uintptr_t)(g_obj[1].base + 0x99508);
+    char hp[260]; size_t got = 0;
+    if (!host_path("C:\\STTNG\\SAVEGAME\\savegame.idx", hp, sizeof hp)) { FILE *f = fopen(hp, "rb"); if (f) { got = fread(g_as_tab, 1, sizeof g_as_tab, f); fclose(f); } }
+    if (got != sizeof g_as_tab) for (int i = 0; i < 9; i++) { memset(g_as_tab + 31 * i, 0, 31); snprintf(g_as_tab + 31 * i, 31, "Save Game %d", i + 1); }
+    for (int i = 0; i < 9; i++) { g_as_tab[31 * i + 30] = 0; g_as_ptrs[i] = pp[i]; pp[i] = (uint32_t)(uintptr_t)(g_as_tab + 31 * i); }
+}
+static void autosave_restore(void) { memcpy((void *)(uintptr_t)(g_obj[1].base + 0x99508), g_as_ptrs, sizeof g_as_ptrs); }
+static int autosave_pick(void)
+{
+    int best = -1; ULONGLONG bt = ~0ull;
+    for (int s = 9 - g_opt.aslots; s < 9; s++) {
+        const char *np = g_as_tab + 31 * s;
+        char dp[48], hp[260]; snprintf(dp, sizeof dp, "C:\\STTNG\\SAVEGAME\\savegame.%d", s + 1);
+        if (host_path(dp, hp, sizeof hp)) continue;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExA(hp, GetFileExInfoStandard, &fa)) { if (bt) { best = s; bt = 0; } continue; }   /* empty */
+        if (strncmp(np, "AUTO ", 5)) continue;                                         /* a player's */
+        ULONGLONG t = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+        if (t < bt) { bt = t; best = s; }
+    }
+    return best;
+}
+static void autosave_toast_draw(uint32_t *px)
+{
+    static HDC dc; static uint32_t *bits; static HFONT f; static int drawn = -1;
+    enum { W = 196, H = 26, X0 = 436, Y0 = 8 };
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        f = menu_font(18, FW_SEMIBOLD, 0);
+    }
+    if (drawn != g_as_toast_slot) {
+        RECT all = { 0, 0, W, H }; HBRUSH b = CreateSolidBrush(RGB(0, 0, 0)), e = CreateSolidBrush(RGB(51, 102, 204));
+        FillRect(dc, &all, b); FrameRect(dc, &all, e); DeleteObject(b); DeleteObject(e);
+        char t[40]; snprintf(t, sizeof t, "AUTO-SAVED  SLOT %d", g_as_toast_slot);
+        SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 204, 102));
+        DrawTextA(dc, t, -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE); GdiFlush(); drawn = g_as_toast_slot;
+    }
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[(Y0 + y) * 640 + X0 + x] = bits[y * W + x] & 0xFFFFFF;
 }
 /* Tactical target list. Each ship object in the DPMI blocks points at its description at +0x14 ("USS Enterprise NCC-1701-D\n...",
  * "Garidian Warbird class ship.\n...") and at the ship it is aiming at at +0x548. The Enterprise's +0x548 is the target the
@@ -1479,6 +1580,7 @@ static void menu_action(int id)
     case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
+    case OB_ASAVE: g_opt.asave = g_opt.asave == 0 ? 5 : g_opt.asave < 10 ? 10 : g_opt.asave < 15 ? 15 : g_opt.asave < 30 ? 30 : 0; break;
     case OB_COMBAT: g_opt.turn = g_opt.turn < 50 ? 50 : g_opt.turn < 75 ? 75 : g_opt.turn < 100 ? 100 : g_opt.turn < 150 ? 150 : g_opt.turn < 200 ? 200 : 25; break;
     case OB_QUIT: LOG("quit from the options panel\n"); ExitProcess(0);
     case OB_RESUME: menu_open(0); return;          /* back to the game's own pause panel */
@@ -1599,6 +1701,10 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) { g_tactical = 0; g_zoom_init = 0; }
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
+            {   static DWORD aslast; DWORD now = GetTickCount();
+                if (aslast && !g_paused && !g_pause_shown) g_as_play += now - aslast > 250 ? 250 : now - aslast;
+                aslast = now;
+                if (vm->bpp == 8 && !g_paused && (LONG)(g_as_toast_until - now) > 0) autosave_toast_draw(px); }
             int over_tl = 0;
             if (g_tactical && !g_paused && !g_pause_shown && vm->bpp == 8) {
                 static DWORD lastscan; DWORD now = GetTickCount();
@@ -2691,12 +2797,53 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_ncount) {   /* testing: STTNG_HOST_COUNT hit counters */
         for (int i = 0; i < g_ncount; i++) if (c->Eip == g_count_at[i]) {
             g_count_n[i]++;
+            if (g_count_n[i] <= 3 && getenv("STTNG_HOST_COUNTBT")) {   /* testing: return addresses up the game's EBP chain */
+                uint32_t o1 = g_obj[0].base, bp = c->Ebp; LOG("hit obj1+%x from obj1+%x via", c->Eip - o1, *(uint32_t *)(uintptr_t)c->Esp - o1);
+                for (int k = 0; k < 12 && bp >= g_obj[1].base && bp + 0x14 <= g_obj[1].base + g_obj[1].vsize; k++) { LOG(" %x", *(uint32_t *)(uintptr_t)(bp + 0x10) - o1); bp = *(uint32_t *)(uintptr_t)bp; }
+                LOG("\n");
+            }
             if (g_count_op[i] == 0x53) { c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip += 1; }
             else { uint32_t t = c->Eip + 5 + g_count_rel[i]; c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = t; }
             static DWORD last; DWORD now = GetTickCount();
             if (now - last > 1000) { last = now; LOG("counts:"); for (int k = 0; k < g_ncount; k++) LOG(" %x=%lu", g_count_at[k] - g_obj[0].base, g_count_n[k]); LOG("\n"); }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + AS_SITE && g_as_patched) {
+        /* AUTO-SAVE (see autosave_pick): the top of a pass of the game's UI loop. When one is due, call save(slot) from here,
+         * returning to this INT3 (the argument is popped then); the original call follows either way. */
+        static int st; static uint32_t reg[3], slot;
+        DWORD now = GetTickCount();
+        if (st) {
+            c->Esp += 4; c->Eax = reg[0]; c->Ecx = reg[1]; c->Edx = reg[2]; st = 0;
+            autosave_restore();
+            g_as_play = 0; g_as_toast_slot = slot + 1; g_as_toast_until = now + 3000;
+            LOG("autosave: slot %u (savegame.%u) written\n", slot + 1, slot + 1);
+            if (getenv("STTNG_HOST_ASLOG")) { LOG("autosave: names"); for (int i = 0; i < 9; i++) LOG(" [%.30s]", g_as_tab + 31 * i); LOG("\n"); }
+        } else {
+            int forced = g_as_now != 0;
+            if ((forced || (g_opt.asave && g_as_play >= (DWORD)g_opt.asave * 60000u)) && !g_tactical && !g_paused && !g_pause_shown
+                && autosave_outermost(c->Ebp)) {
+                g_as_now = 0;
+                autosave_names();
+                int s = autosave_pick();
+                if (s < 0) { autosave_restore(); LOG("autosave: slots %d-9 all hold the player's saves; skipped\n", 10 - g_opt.aslots); g_as_play = 0; }
+                else {
+                    char *nm = g_as_tab + 31 * s;
+                    SYSTEMTIME t; GetLocalTime(&t);
+                    static const char *mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+                    memset(nm, 0, 31); snprintf(nm, 31, "AUTO %d %s %02d:%02d", t.wDay, mon[(t.wMonth + 11) % 12], t.wHour, t.wMinute);
+                    LOG("autosave: saving to slot %d as \"%s\" after %lu s of play\n", s + 1, nm, (unsigned long)(g_as_play / 1000));
+                    st = 1; slot = (uint32_t)s; reg[0] = c->Eax; reg[1] = c->Ecx; reg[2] = c->Edx;
+                    c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = slot;
+                    c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip;
+                    c->Eip = g_obj[0].base + 0x265;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = g_as_target;
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x84d71 && g_worf_patched) {
         /* the ship update's call of Worf's AI (obj1+0x67324, ship on the stack): with the tactics on, he fights only the
@@ -3034,6 +3181,13 @@ int main(int argc, char **argv)
             else LOG("count: obj1+%x is not a push ebx or call\n", off);
             while (*p == ',' || *p == ' ') p++;
         }
+    }
+    {   /* AUTO-SAVE: an INT3 on the UI loop's call of obj1+0x2bc19 at obj1+0xc13e (see autosave_pick) */
+        uint8_t *ap = (uint8_t *)(uintptr_t)(g_obj[0].base + AS_SITE);
+        uint32_t t = ap[0] == 0xE8 ? (uint32_t)(uintptr_t)ap + 5 + *(int32_t *)(ap + 1) : 0;
+        if (t == g_obj[0].base + 0x2bc19) { g_as_target = t; ap[0] = 0xCC; g_as_patched = 1;
+            LOG("autosave: hook installed (every %d min of play, slots %d-9)\n", g_opt.asave, 10 - g_opt.aslots); }
+        else LOG("warning: unexpected bytes at obj1+0x%x; no auto-save\n", AS_SITE);
     }
     {   /* Worf's tactics: an INT3 on the ship update's call of his AI (call obj1+0x67324 at obj1+0x84d71) */
         uint8_t *wp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x84d71);
