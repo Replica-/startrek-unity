@@ -676,7 +676,8 @@ enum { MAP_GAME, MAP_VIEW, MAP_HOST, MAP_BTN };         /* WIDESCREEN layout (be
                                                            (MAP_BTN: the game gets the pointer, the host draws it) */
 static int wide_map(int x, int y, int *gx, int *gy); static volatile int g_cv_x, g_cv_y;
 static volatile int g_pause_shown, g_pause_hover;
-static volatile LONG g_as_now;                /* testing (script "ms:V:"): auto-save at the next chance, whatever the interval */
+static volatile int g_fire_shots;             /* testing (STTNG_HOST_SHOTFIRE): frames still to save after Worf fires */
+static volatile LONG g_as_now;              /* testing (script "ms:V:"): auto-save at the next chance, whatever the interval */
 static uint32_t g_tl_ent; static int sread(uint32_t a, void *dst, uint32_t n); static uint32_t sread32(uint32_t a); static uint32_t targets_current(void);
 static void input_script(void)
 {
@@ -1008,6 +1009,16 @@ static int tactical_visible(const uint32_t *px)        /* the tactical screen's 
     int ok = 0; for (int i = 0; i < 48; i++) ok += (px[g_tac_sig[i][1] * 640 + g_tac_sig[i][0]] & 0xFFFFFF) == g_tac_rgb[i];
     return ok >= 44;
 }
+/* The same by palette index (learnt from a frame whose colours matched): a palette effect such as the red flash when the ship
+ * is hit changes the colours, not the indices. Returns how many of the 48 points match, -1 before anything was learnt. */
+static uint8_t g_tac_idx[48]; static int g_tac_idx_ok;
+static int tactical_index_match(const uint8_t *fb, int learn)
+{
+    if (learn) { for (int i = 0; i < 48; i++) g_tac_idx[i] = fb[g_tac_sig[i][1] * 640 + g_tac_sig[i][0]]; g_tac_idx_ok = 1; return 48; }
+    if (!g_tac_idx_ok) return -1;
+    int ok = 0; for (int i = 0; i < 48; i++) ok += fb[g_tac_sig[i][1] * 640 + g_tac_sig[i][0]] == g_tac_idx[i];
+    return ok;
+}
 static volatile int g_ptr_x = 320, g_ptr_y = 240;       /* pointer position in 640x480, kept while the panel takes the input */
 /* The game's own pointer (copied from a capture): its tip is the mouse position. The host draws it over the OPTIONS button
  * and the options panel, which would otherwise hide the game's pointer. 'o' white, 'x' black, '.' transparent. */
@@ -1148,7 +1159,7 @@ static int tl_readable(uint32_t a, uint32_t len)
 }
 static int tl_rows(void) { return g_tl_n ? g_tl_n : 1; }
 static char g_worf_msg[48];                             /* what Worf is doing, for the target list (see worf_think) */
-static int tl_h(void) { return TL_HEAD + tl_rows() * TL_ROW + 4 + (g_worf_msg[0] ? TL_ROW : 0); }
+static int tl_h(void) { return TL_HEAD + tl_rows() * TL_ROW + 4; }
 static int targets_hit(int x, int y)        /* -2 outside the list, -1 its header, else the row */
 {
     if (!g_tactical || g_paused || g_pause_shown || !g_tl_ent) return -2;
@@ -1365,8 +1376,14 @@ static void targets_draw(uint32_t *px)
         int capt = g_capt_tgt && g_capt_tgt == g_tl[i].obj;
         RECT t = { 12, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fr, g_tl[i].name, t, sel ? (hos ? RGB(150, 0, 0) : RGB(0, 0, 0)) : hov ? lit : hos ? RGB(240, 70, 50) : blue, DT_LEFT | DT_END_ELLIPSIS);
         if (capt) { RECT c2 = { TL_W - 30, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fw, "CPT", c2, sel ? RGB(0, 0, 0) : lit, DT_RIGHT); }
+        if (g_worf_tgt && g_worf_tgt == g_tl[i].obj) {          /* Worf's target: a gold marker (hollow while he evades) */
+            int ev = strstr(g_worf_msg, "EVADING") != NULL, cy = y + TL_ROW / 2 - 1;
+            POINT tri[3] = { { 2, cy - 5 }, { 10, cy }, { 2, cy + 5 } };
+            HBRUSH gb = CreateSolidBrush(RGB(255, 200, 40)); HPEN gp = CreatePen(PS_SOLID, 1, sel ? RGB(0, 0, 0) : RGB(255, 200, 40));
+            HGDIOBJ ob = SelectObject(dc, ev ? GetStockObject(NULL_BRUSH) : (HGDIOBJ)gb), op = SelectObject(dc, gp);
+            Polygon(dc, tri, 3); SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(gb); DeleteObject(gp);
+        }
     }
-    if (g_worf_msg[0]) { int y = TL_HEAD + 2 + tl_rows() * TL_ROW; RECT t = { 8, y, TL_W - 6, y + TL_ROW }; menu_text(dc, fw, g_worf_msg, t, RGB(240, 200, 60), DT_LEFT | DT_END_ELLIPSIS); }
     GdiFlush();
     for (int y = 0; y < h; y++) for (int x = 0; x < TL_W; x++) px[(TL_Y0 + y) * 640 + TL_X0 + x] = bits[y * TL_W + x] & 0xFFFFFF;
 }
@@ -1523,6 +1540,26 @@ static void ship_panel_draw(uint32_t *cv, int x0, int y0, int which)
     if (g_doll_ok[which]) doll_blit(cv, x0 + (PW - 130) / 2, y0 + 25, 130, 57, which, 0, 0, DOLL_W, 108);
     else panel_hint(cv, x0, y0 + 25, PW, 57, which ? "OPEN SENSORS ONCE" : "OPEN DAMAGE ONCE");
 }
+/* 2D the game draws into its own small view after the stars (such as "SCANNING SECTOR" before the ships are known): the wide
+ * view would cover it, so it is drawn on top of the wide view, which has the same scale (offset (WV_W - 320) / 2). Taken from
+ * the shown picture: lit pixels of the game's view area with a lit neighbour (the stars, single pixels, are left out) that
+ * differ from the stars the game drew at the frame start (g_vstar). */
+enum { VO_MAX = 24000 };
+static uint8_t g_vstar[320 * 220]; static volatile int g_vstar_ok;
+static uint16_t g_vo_x[VO_MAX], g_vo_y[VO_MAX]; static uint32_t g_vo_c[VO_MAX]; static int g_vo_n;
+static void view_overlay_find(const uint8_t *fb, const uint32_t *px)
+{
+    g_vo_n = 0;
+    for (int y = 1; y < 219; y++) for (int x = 1; x < 319; x++) {
+        const uint8_t *p = fb + (WV_Y + y) * 640 + WV_X + x; if (!*p) continue;
+        if (!p[-1] && !p[1] && !p[-640] && !p[640]) continue;
+        if (g_vstar_ok && g_vstar[y * 320 + x] == *p) continue;
+        if (g_tl_ent && WV_X + x >= TL_X0 && y + WV_Y >= TL_Y0 && y + WV_Y < TL_Y0 + tl_h()) continue;   /* (under our list) */
+        if (WV_X + x >= g_ptr_x - 1 && WV_X + x < g_ptr_x + 13 && WV_Y + y >= g_ptr_y - 1 && WV_Y + y < g_ptr_y + 18) continue;   /* the pointer */
+        if (g_vo_n < VO_MAX) { g_vo_x[g_vo_n] = (uint16_t)x; g_vo_y[g_vo_n] = (uint16_t)y; g_vo_c[g_vo_n] = px[(WV_Y + y) * 640 + WV_X + x]; g_vo_n++; }
+    }
+    if (g_vo_n >= VO_MAX / 2) g_vo_n = 0;      /* most of the view: not an overlay (a screen change or a flash) */
+}
 /* The wide tactical picture from the game's 640x480 picture px (the game's own small view in it is replaced). */
 static void wide_compose(uint32_t *cv, const uint32_t *px)
 {
@@ -1554,6 +1591,7 @@ static void wide_compose(uint32_t *cv, const uint32_t *px)
             for (int x = 0; x < WV_W; x++) { const uint8_t *p = g_pal[s[x * W / WV_W]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
         ReleaseSRWLockShared(&g_wide_lock);
     }
+    for (int i = 0; i < g_vo_n; i++) cv[(WV_Y + g_vo_y[i]) * CV_WIDE + WV_X + (WV_W - 320) / 2 + g_vo_x[i]] = g_vo_c[i];
     if (g_tl_ent)                                               /* the target list (drawn in the game's picture) over the view */
         for (int y = 0; y < tl_h(); y++) memcpy(cv + (TL_Y0 + y) * CV_WIDE + TL_CX, px + (TL_Y0 + y) * 640 + TL_X0, TL_W * 4);
     ship_panel_draw(cv, 484 + PANEL_W, 296, 0);
@@ -1696,9 +1734,14 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                     px[i] = ((rr << 3 | rr >> 2) << 16) | ((gg << 2 | gg >> 4) << 8) | (bb << 3 | bb >> 2); }
             }
             g_pause_shown = vm->bpp == 8 && pause_panel_visible(px);
-            {   static int miss; int tv = vm->bpp == 8 && tactical_visible(px);  /* (a few frames' grace: the pointer may cover the label) */
+            {   /* Tactical by colour (and then its palette indices are learnt), else by index (a palette flash). A few frames'
+                 * grace when most points still match (the pointer may cover the label); another screen (a hail, the bridge)
+                 * matches few of them and ends the wide layout at once, or the 3D view would be drawn over that screen. */
+                static int miss; int tv = vm->bpp == 8 && tactical_visible(px), im = -1;
+                if (tv) tactical_index_match(snap, 1); else if (vm->bpp == 8) { im = tactical_index_match(snap, 0); if (im >= 44) tv = 1; }
                 int was = g_tactical;
-                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) { g_tactical = 0; g_zoom_init = 0; }
+                if (tv) { miss = 0; g_tactical = 1; }
+                else if (++miss > 30 || (im >= 0 && im < 30)) { g_tactical = 0; g_zoom_init = 0; }
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             {   static DWORD aslast; DWORD now = GetTickCount();
@@ -1725,7 +1768,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             int hostptr = 0, vptr = 0;
             if (L) {
                 int gx, gy, reg = wide_map(g_cv_x, g_cv_y, &gx, &gy);
-                if (L == 2) wide_compose(cv, px);
+                if (L == 2) { view_overlay_find(snap, px); wide_compose(cv, px); }
                 else { memset(cv, 0, sizeof cv); for (int y = 0; y < 480; y++) memcpy(cv + y * CV_WIDE + CV_PILLAR, px + y * 640, 640 * 4); }
                 hostptr = reg == MAP_HOST || reg == MAP_BTN; vptr = reg == MAP_VIEW && L == 2;
                 if (hostptr) pointer_draw_s(cv, CV_WIDE, 480, g_cv_x, g_cv_y, 1);
@@ -1746,6 +1789,11 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                     for (int y = 0; y < H; y++) { const uint8_t *s = g_wshow + y * WBUF_P; uint32_t *d = vb + y * W;
                         for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[s[x]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
                     ReleaseSRWLockShared(&g_wide_lock);
+                    for (int i = 0; i < g_vo_n; i++) {            /* the game's own 2D in its view, scaled up (see view_overlay_find) */
+                        int X0 = ((WV_W - 320) / 2 + g_vo_x[i]) * W / WV_W, X1 = ((WV_W - 320) / 2 + g_vo_x[i] + 1) * W / WV_W;
+                        int Y0 = g_vo_y[i] * H / WV_H, Y1 = (g_vo_y[i] + 1) * H / WV_H;
+                        for (int y = Y0; y < Y1 && y < H; y++) for (int x = X0; x < X1 && x < W; x++) vb[y * W + x] = g_vo_c[i];
+                    }
                     int vx0 = dr.left + WV_X * dw / OW, vy0 = dr.top + WV_Y * dh / 480, vx1 = dr.left + (WV_X + WV_W) * dw / OW, vy1 = dr.top + (WV_Y + WV_H) * dh / 480;
                     if (vptr) pointer_draw_s(vb, W, H, (g_cv_x - WV_X) * W / WV_W, (g_cv_y - WV_Y) * H / WV_H, H / WV_H > 1 ? H / WV_H : 1);
                     BITMAPINFO bv = bi; bv.bmiHeader.biWidth = W; bv.bmiHeader.biHeight = -H;
@@ -1762,6 +1810,30 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 }
             }
             g_frames_shown++;
+            if (L == 2 && g_fire_shots > 0 && g_frames_shown % 2 == 0) {   /* testing (STTNG_HOST_SHOTFIRE=<prefix>): after Worf fires */
+                g_fire_shots--; char fn[300]; snprintf(fn, sizeof fn, "%sfire%u.bmp", getenv("STTNG_HOST_SHOTFIRE"), g_frames_shown); FILE *f = fopen(fn, "wb");
+                if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + OW * 480 * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = OW; ih.biHeight = -480;
+                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(out, 1, OW * 480 * 4, f); fclose(f); }
+                int W = g_wide_w, H = g_wide_h; static uint32_t wpx[WBUF_P * WBUF_H];
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[g_wshow[y * WBUF_P + x]]; wpx[y * W + x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
+                snprintf(fn, sizeof fn, "%sfire%uw.bmp", getenv("STTNG_HOST_SHOTFIRE"), g_frames_shown); f = fopen(fn, "wb");
+                if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + W * H * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = W; ih.biHeight = -H;
+                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(wpx, 1, W * H * 4, f); fclose(f); }
+            }
+            if (L == 2 && getenv("STTNG_HOST_VIEWDIFF")) {     /* testing: the game drew more than stars into its own view area */
+                static DWORD lastsave; int lit = 0;
+                for (int y = 24; y < 242; y++) for (int x = 320; x < 638; x++) {
+                    if (g_tl_ent && x >= TL_X0 && x < TL_X0 + TL_W && y >= TL_Y0 && y < TL_Y0 + tl_h()) continue;
+                    uint32_t p = px[y * 640 + x]; lit += ((p >> 16 & 255) + (p >> 8 & 255) + (p & 255)) > 200; }
+                if (lit > 40 && GetTickCount() - lastsave > 700) {
+                    lastsave = GetTickCount(); char fn[300]; snprintf(fn, sizeof fn, "%sdiff%u", getenv("STTNG_HOST_VIEWDIFF"), g_frames_shown);
+                    LOG("viewdiff: %d lit pixels in the game's view area, frame %u\n", lit, g_frames_shown);
+                    for (int k = 0; k < 2; k++) { char f2[320]; snprintf(f2, sizeof f2, "%s%s.bmp", fn, k ? "c" : "r"); FILE *f = fopen(f2, "wb");
+                        const uint32_t *src = k ? out : px; int w = k ? OW : 640;
+                        if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + w * 480 * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = w; ih.biHeight = -480;
+                                 fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(src, 1, w * 480 * 4, f); fclose(f); } }
+                }
+            }
             if (getenv("STTNG_HOST_PRESENTSTATS")) {             /* testing: log the time of every present whose picture changed */
                 static uint32_t lasth; uint32_t h = 2166136261u; for (int i = 0; i < 640 * 480; i += 7) h = (h ^ px[i]) * 16777619u;
                 static unsigned loops; loops++;
@@ -1787,7 +1859,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 }
             }
         }
-        DwmFlush();                                      /* wait for the compositor: one frame per monitor refresh */
+        DwmFlush();                                     /* wait for the compositor: one frame per monitor refresh */
     }
     return 0;
 }
@@ -2897,6 +2969,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
                 uint32_t args[3]; int na = 0, fn = (int)worf_think(args, &na);
                 { static char last[48]; if (strcmp(last, g_worf_msg)) { snprintf(last, sizeof last, "%s", g_worf_msg); LOG("worf: %s\n", g_worf_msg); } }
                 if (fn) { static unsigned nf[2]; nf[na == 1 ? 0 : 1]++; static DWORD lt; if (GetTickCount() - lt > 5000) { lt = GetTickCount(); LOG("worf: fired phasers %u, torpedoes %u\n", nf[0], nf[1]); } }
+                if (fn && getenv("STTNG_HOST_SHOTFIRE")) g_fire_shots = 12;   /* testing: save the next frames of the view */
                 if (fn) {
                     wreg[0] = c->Eax; wreg[1] = c->Ecx; wreg[2] = c->Edx; wpop = 4 * na; ws = 1;
                     for (int i = na - 1; i >= 0; i--) { c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = args[i]; }
@@ -2918,6 +2991,10 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
              * star keeps its offset from the middle; the stars are repeated every 320 pixels to fill the wider sides. */
             uint32_t o2 = g_obj[1].base; const uint8_t *bb = (const uint8_t *)(uintptr_t)*(uint32_t *)(uintptr_t)(o2 + 0x1534c);
             int vx = *(int32_t *)(uintptr_t)(o2 + 0x7838c), vy = *(int32_t *)(uintptr_t)(o2 + 0x78390), vw = *(int32_t *)(uintptr_t)(o2 + 0x7839c), vh = *(int32_t *)(uintptr_t)(o2 + 0x783a0);
+            if (bb && vx == WV_X && vy == WV_Y && vw == 320 && vh == 220) {   /* the stars, for view_overlay_find */
+                for (int y = 0; y < 220; y++) memcpy(g_vstar + y * 320, bb + (vy + y) * 640 + vx, 320);
+                g_vstar_ok = 1;
+            }
             float k = (float)H / WV_H; int sz = k >= 1.75f ? 2 : 1, per = (int)(vw * k);
             if (bb && vw > 0 && vh > 0 && vx + vw <= 641 && vy + vh <= 480 && per > 0)
                 for (int y = 0; y < vh; y++) for (int x = 0; x < vw && vx + x < 640; x++) {

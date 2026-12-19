@@ -431,8 +431,22 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     are entries obj2+0x77f1c[0..7] (Dorsal Fore, Ventral Fore, Nacelle Port, Lateral, Nacelle Stb, Engineering, Dorsal Aft,
     Ventral Aft). SYSTEMS = average capacity/design of entries 8-31 (sensors, phasers, torpedoes, tractors, life support,
     computer cores, engines); no hull figure found yet.
-  - Not done: stars in the wider sides repeat the middle's; phaser beams or other 2D drawn into the game's view after the 3D
-    frame would be lost (not seen yet); the render size is chosen when tactical starts (resize then re-enter).
+  - Phaser beams are drawn by the 3D renderer, so they are in the wide view (checked frame by frame after Worf's shots; at
+    2048x840 a beam is several pixels wide). The game's own 2D in its small view (seen: "SCANNING SECTOR" at the start of a
+    fight, before the ships are known) was covered by the wide view: the host now takes the lit pixels of the game's view area
+    that have a lit neighbour (the stars are single pixels) and differ from the stars at the frame start (copied in the frame
+    INT3), skipping the game's pointer and the target list, and draws them over the wide view at +107 (same scale), both in the
+    picture and in the full-resolution view. Fewer than 12000 pixels, else it is not an overlay.
+  - Leaving tactical (a hail from the enemy, the bridge): the host kept the wide layout for 30 frames of grace (meant for the
+    pointer covering the TACTICAL label), so the 3D view, list and panels were drawn over the hail screen. The palette indices of
+    the 48 signature points are now learnt whenever the colours match; a frame matches by index too (the red flash when the ship
+    is hit turns palette entry 0 red: the colours change, the indices don't, and the flash reaches the wide view, whose
+    background is entry 0 as well), and fewer than 30 index matches (another screen) ends the wide layout at once. The game's
+    FULL view (641x278) is shown 4:3, as before.
+  - Not done: stars in the wider sides repeat the middle's; the render size is chosen when tactical starts (resize then
+    re-enter).
+  - Test helpers: `STTNG_HOST_VIEWDIFF=<prefix>` (save the game's picture and the wide picture when more than stars is drawn in
+    the game's view area), `STTNG_HOST_SHOTFIRE=<prefix>` (save the next frames and the full-resolution view when Worf fires).
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
 - **Worf's tactics.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
@@ -450,7 +464,8 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     movement), at 999 / 600 / 300 as it gets near; phasers every ~1.5 s inside 6500, torpedoes as well once the target's
     shields are under 35%. EVADE when our shields are under 30% or a fore section under 15%: away from the target (the
     aft towards it, torpedoes from the aft tube) until our shields are back over 60%.
-  - the list shows attacking ships in red and a line with what Worf is doing (ATTACKING AFT SHIELD, EVADING, STANDING BY).
+  - the list shows attacking ships in red and a gold marker on the row of the ship Worf is fighting (hollow while he evades).
+    What he is doing (ATTACKING AFT SHIELD, EVADING, STANDING BY) is only logged now; it was a line under the list.
   In a test fight: 22 phaser and 4 torpedo shots, the Warbird's shields from 1344 to 98.
 - **Crash fix: late single steps.** The timer thread delivers interrupts by setting the trap flag on the game thread; a
   trap could land after another exception had already taken the request (and Windows reports the flag cleared). The
