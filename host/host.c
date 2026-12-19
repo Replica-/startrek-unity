@@ -392,6 +392,12 @@ static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, tur
  * turn: TURN SPEED in percent; 100 = ships turn per second what they turned per frame at 20 frames a second. */
 static int g_ncount; static uint32_t g_count_at[16]; static uint8_t g_count_op[16]; static int32_t g_count_rel[16]; static volatile unsigned long g_count_n[16];   /* testing */
 static int g_worf_patched;
+static int g_nsl; static uint32_t g_sl_at[9];   /* testing: STTNG_HOST_SNDLIST */
+static int g_sndwalk_patched;                   /* the sound update's list walk checks its next node (obj1+0x1358b) */
+static int sndlist_readable(uint32_t a)         /* a list node: game heap (obj2 or the DPMI blocks) */
+{
+    return (a >= g_obj[1].base && a + 12 <= g_obj[1].base + g_obj[1].vsize) || (a >= 0x30000000u && a + 12 <= g_dpmi_next);
+}
 static volatile LONG g_zoom_notch; static volatile int g_zoom_init;   /* tactical map: wheel notches (+ closer), default zoom applied */
 static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
@@ -1147,7 +1153,7 @@ static void autosave_toast_draw(uint32_t *px)
  * "Garidian Warbird class ship.\n...") and at the ship it is aiming at at +0x548. The Enterprise's +0x548 is the target the
  * SENSORS panel shows and Worf fires at. The host finds the ships once a second while tactical is up, lists the others over the
  * top-left corner of the grid and, on a click, makes that ship the Enterprise's target. */
-typedef struct { uint32_t obj, text; char name[40]; } TGT;
+typedef struct { uint32_t obj, text; int dead; char name[40]; } TGT;   /* dead: the ship's +0x24 is set (destroyed) */
 static TGT g_tl[10]; static volatile int g_tl_n; static uint32_t g_tl_ent, g_tl_ent_text; static volatile int g_tl_hover = -1;
 /* over the top right corner of the game's view (game x 319-639, y 23-243); with the wide layout shown at TL_CX instead */
 enum { TL_X0 = 639 - 4 - 168, TL_Y0 = 27, TL_W = 168, TL_HEAD = 20, TL_ROW = 17, TL_CX = 853 - 4 - 168 };
@@ -1306,7 +1312,7 @@ static uint32_t targets_current(void)
 static void targets_select(int r)
 {
     if (r < 0 || r >= g_tl_n || !targets_current()) return;
-    if (sread32(g_tl[r].obj + 0x14) != g_tl[r].text) return;
+    if (sread32(g_tl[r].obj + 0x14) != g_tl[r].text || g_tl[r].dead) return;
     LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), g_tl[r].obj, g_tl[r].name);
     g_capt_tgt = g_capt_tgt == g_tl[r].obj ? 0 : g_tl[r].obj;           /* the captain's choice overrides Worf; again: back to him */
     uint32_t v = g_tl[r].obj; SIZE_T put; WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(g_tl_ent + 0x548), &v, 4, &put);
@@ -1337,7 +1343,7 @@ static void targets_scan(void)
         for (int j = 0; j < nc && !ok; j++) ok = tg == cand[j];
         if (!ok) continue;
         if (!strncmp(cstr[i], g_ent_prefix, sizeof g_ent_prefix - 1)) continue;
-        TGT *e = &tl[n++]; e->obj = cand[i]; e->text = ctext[i];
+        TGT *e = &tl[n++]; e->obj = cand[i]; e->text = ctext[i]; e->dead = sread32(cand[i] + 0x24) != 0;
         const char *s = cstr[i]; int k = 0;
         while (k < 39 && s[k] && s[k] != '\\' && s[k] != '.' && s[k] != '\n') { e->name[k] = s[k]; k++; }
         e->name[k] = 0; char *c = strstr(e->name, " class ship"); if (c) *c = 0;
@@ -1348,6 +1354,8 @@ static void targets_scan(void)
     }
     int changed = n != g_tl_n || (ent >= 0 ? cand[ent] : 0) != g_tl_ent;
     for (int i = 0; i < n && !changed; i++) changed = tl[i].obj != g_tl[i].obj;
+    for (int i = 0; i < n; i++) for (int j = 0; j < g_tl_n; j++)
+        if (tl[i].obj == g_tl[j].obj && tl[i].dead != g_tl[j].dead) LOG("target list: %s (%08x) %s, +0x24 = %08x\n", tl[i].name, tl[i].obj, tl[i].dead ? "destroyed" : "back", sread32(tl[i].obj + 0x24));
     memcpy(g_tl, tl, sizeof tl); g_tl_ent = ent >= 0 ? cand[ent] : 0; g_tl_ent_text = ent >= 0 ? ctext[ent] : 0; g_tl_n = n;
     if (changed) { LOG("target list: Enterprise %08x, %d other ships", g_tl_ent, n); for (int i = 0; i < n; i++) LOG(", %08x %s", tl[i].obj, tl[i].name); LOG("\n"); }
 }
@@ -1371,9 +1379,15 @@ static void targets_draw(uint32_t *px)
     if (!g_tl_n) { RECT t = { 10, TL_HEAD, TL_W - 6, TL_HEAD + TL_ROW }; menu_text(dc, fr, "no other ships", t, RGB(18, 70, 130), DT_LEFT); }
     for (int i = 0; i < g_tl_n; i++) {
         int y = TL_HEAD + 2 + i * TL_ROW, sel = g_tl[i].obj == cur, hov = i == g_tl_hover;
-        if (sel) menu_round(dc, 4, y, TL_W - 4, y + TL_ROW - 1, 10, hov ? lit : RGB(110, 180, 240), RGB(0, 0, 0));
+        if (sel && !g_tl[i].dead) menu_round(dc, 4, y, TL_W - 4, y + TL_ROW - 1, 10, hov ? lit : RGB(110, 180, 240), RGB(0, 0, 0));
         int hos = 0; for (int k = 0; k < g_nhostile; k++) hos |= g_hostile[k] == g_tl[i].obj;      /* attacking us: red */
         int capt = g_capt_tgt && g_capt_tgt == g_tl[i].obj;
+        if (g_tl[i].dead) {                                     /* destroyed: grey, tagged, not pickable */
+            RECT t = { 12, y - 1, TL_W - 70, y + TL_ROW }, d = { TL_W - 72, y, TL_W - 8, y + TL_ROW };
+            menu_text(dc, fr, g_tl[i].name, t, RGB(90, 90, 90), DT_LEFT | DT_END_ELLIPSIS);
+            menu_text(dc, fw, "DESTROYED", d, RGB(120, 120, 120), DT_RIGHT);
+            continue;
+        }
         RECT t = { 12, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fr, g_tl[i].name, t, sel ? (hos ? RGB(150, 0, 0) : RGB(0, 0, 0)) : hov ? lit : hos ? RGB(240, 70, 50) : blue, DT_LEFT | DT_END_ELLIPSIS);
         if (capt) { RECT c2 = { TL_W - 30, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fw, "CPT", c2, sel ? RGB(0, 0, 0) : lit, DT_RIGHT); }
         if (g_worf_tgt && g_worf_tgt == g_tl[i].obj) {          /* Worf's target: a gold marker (hollow while he evades) */
@@ -1992,6 +2006,13 @@ static void deliver_pending(CONTEXT *c)
     c->Esp = (DWORD)(uintptr_t)sp; c->Eip = (DWORD)(uintptr_t)entry; g_isr_handler = handler; g_isr_started = 1;
     if (entry == g_call_entry && handler == g_obj[0].base + 0xa1c6 && getenv("STTNG_HOST_TRACE")) { g_trace_left = 8000000; c->EFlags |= 0x100; }
     g_pend_since = 0;
+}
+/* For an INT3 handled early in veh (returning without veh_inner): take the timer thread's trap request and deliver what is due,
+ * as the end of veh does. */
+static void sstep_settle(CONTEXT *c)
+{
+    if (g_step_req && (c->EFlags & 0x100) && !g_watch_rearm) { c->EFlags &= ~0x100u; g_step_req = 0; }
+    deliver_pending(c);
 }
 
 static DWORD WINAPI timer_thread(LPVOID unused)
@@ -2866,6 +2887,38 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip += 1;          /* the push ebx it replaced */
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x1358b && g_sndwalk_patched) {
+        /* The sound update (obj1+0x134a4) walks the sound list (head obj2+0x9ee78; node: +0 sound, +8 next) and takes the next
+         * node before handling the current sound. For some states it calls obj1+0x1322c, which frees every finished sound in
+         * the list (obj1+0x12474); when that is the node the walk goes to next, the walk reads a freed (zeroed) node and the
+         * game crashed at obj1+0x1358e. So the next node must still be in the list, or this pass ends (the function's own exit,
+         * obj1+0x1359c, clears its busy flag; the update runs again moments later). */
+        static unsigned nodes, cut; static DWORD lt;
+        uint32_t node = c->Ebp, n = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9ee78); int ok = 0;
+        for (int k = 0; n && k < 512; k++) {
+            if (n == node) { ok = 1; break; }
+            if (!sndlist_readable(n)) break;
+            n = *(uint32_t *)(uintptr_t)(n + 8);
+        }
+        nodes++;
+        if (GetTickCount() - lt > 30000) { lt = GetTickCount(); if (cut) LOG("sound list: %u nodes walked, %u passes ended at a freed node\n", nodes, cut); }
+        if (!ok) { cut++; if (cut <= 5) LOG("sound list: the next node (%08x) was freed during the update; pass ended\n", node);
+                   c->Eip = g_obj[0].base + 0x1359c; }
+        else { c->Ebx = *(uint32_t *)(uintptr_t)node; c->Eip += 3; }     /* mov ebx, [ebp] */
+        /* The game waits for sounds in a loop that traps here every few microseconds: interrupts must be delivered from here
+         * (a trap flag set by the timer thread is lost while the thread is in this handler), or no tick or sound callback ever
+         * runs and the sound being waited for never ends. */
+        sstep_settle(c);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_nsl) {     /* testing: STTNG_HOST_SNDLIST, writes of the sound list head */
+        for (int i = 0; i < g_nsl; i++) if (c->Eip == g_sl_at[i]) {
+            uint32_t a = *(uint32_t *)(uintptr_t)(c->Eip + 1), old = *(uint32_t *)(uintptr_t)a;   /* mov [imm32], eax */
+            *(uint32_t *)(uintptr_t)a = c->Eax; c->Eip += 5; sstep_settle(c);
+            LOG("sndlist: obj1+%x head %08x -> %08x isr=%ld ret obj1+%x\n", g_sl_at[i] - g_obj[0].base, old, c->Eax, (long)g_isr_active, *(uint32_t *)(uintptr_t)c->Esp - g_obj[0].base);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_ncount) {   /* testing: STTNG_HOST_COUNT hit counters */
         for (int i = 0; i < g_ncount; i++) if (c->Eip == g_count_at[i]) {
             g_count_n[i]++;
@@ -2878,6 +2931,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             else { uint32_t t = c->Eip + 5 + g_count_rel[i]; c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = t; }
             static DWORD last; DWORD now = GetTickCount();
             if (now - last > 1000) { last = now; LOG("counts:"); for (int k = 0; k < g_ncount; k++) LOG(" %x=%lu", g_count_at[k] - g_obj[0].base, g_count_n[k]); LOG("\n"); }
+            sstep_settle(c);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -3258,6 +3312,19 @@ int main(int argc, char **argv)
             else LOG("count: obj1+%x is not a push ebx or call\n", off);
             while (*p == ',' || *p == ' ') p++;
         }
+    }
+    {   /* the sound update's list walk: check the next node is still in the list (see the INT3 handler for obj1+0x1358b) */
+        uint8_t *wp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x1358b), *xp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x1359c);
+        static const uint8_t want[] = { 0x8B, 0x5D, 0x00, 0x8A, 0x43, 0x5C }, xwant[] = { 0x31, 0xC9, 0x89, 0x0D };
+        if (!memcmp(wp, want, sizeof want) && !memcmp(xp, xwant, sizeof xwant) && *(uint32_t *)(xp + 4) == g_obj[1].base + 0x9ee74) {
+            wp[0] = 0xCC; g_sndwalk_patched = 1; LOG("sound list: walk check installed\n"); }
+        else LOG("warning: unexpected bytes at obj1+0x1358b; sound list walk not checked\n");
+    }
+    if (getenv("STTNG_HOST_SNDLIST")) {        /* testing: the nine writes of the sound list head (mov [obj2+0x9ee78], eax) */
+        static const uint32_t at[] = { 0x122f9, 0x123c5, 0x12422, 0x1259f, 0x1280c, 0x12a16, 0x131b9, 0x13544, 0x13b43 };
+        for (int i = 0; i < 9; i++) { uint8_t *ip = (uint8_t *)(uintptr_t)(g_obj[0].base + at[i]);
+            if (ip[0] == 0xA3 && *(uint32_t *)(ip + 1) == g_obj[1].base + 0x9ee78) { ip[0] = 0xCC; g_sl_at[g_nsl++] = (uint32_t)(uintptr_t)ip; } }
+        LOG("sndlist: %d writes trapped\n", g_nsl);
     }
     {   /* AUTO-SAVE: an INT3 on the UI loop's call of obj1+0x2bc19 at obj1+0xc13e (see autosave_pick) */
         uint8_t *ap = (uint8_t *)(uintptr_t)(g_obj[0].base + AS_SITE);

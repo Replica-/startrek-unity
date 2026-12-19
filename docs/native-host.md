@@ -465,12 +465,29 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     shields are under 35%. EVADE when our shields are under 30% or a fore section under 15%: away from the target (the
     aft towards it, torpedoes from the aft tube) until our shields are back over 60%.
   - the list shows attacking ships in red and a gold marker on the row of the ship Worf is fighting (hollow while he evades).
+    A destroyed ship (its +0x24 set to 1; the object stays, so it stays listed) is grey with DESTROYED and can't be picked;
+    Worf moves on to the next attacker. Seen in a 7-minute test fight: the Warbird destroyed, Worf onto the Shuttle.
     What he is doing (ATTACKING AFT SHIELD, EVADING, STANDING BY) is only logged now; it was a line under the list.
   In a test fight: 22 phaser and 4 torpedo shots, the Warbird's shields from 1344 to 98.
 - **Crash fix: late single steps.** The timer thread delivers interrupts by setting the trap flag on the game thread; a
   trap could land after another exception had already taken the request (and Windows reports the flag cleared). The
   handler passed it on, the system's handlers (on the host's stack, while the game runs on its own stack) failed with
   C0000029, and the game died ("jump to null" in the log, at random times). Such traps are now taken as late deliveries.
+- **Crash fix: freed sound node.** About one combat in 12-30 died with an access violation at obj1+0x1358e (`mov al,
+  [ebx+0x5c]`, EBX = 0). The sound update obj1+0x134a4 (main thread; busy flag obj2+0x9ee74) walks the sound list (head
+  obj2+0x9ee78; node +0 sound, +8 next; `remove` obj1+0x1b76f frees the node, and the game's heap zeroes freed blocks between
+  USED/FREE markers) and takes the next node before handling the current sound. States 3 and 6 call obj1+0x1322c, which
+  first frees every finished sound in the whole list (obj1+0x12474, when obj1+0x125b8 says so); when that is the node the walk
+  goes to next, the walk reads the freed node. A bug of the game's (the host's zero-length streaming samples, which finish at
+  once, make it likelier). Traced with `STTNG_HOST_SNDLIST=1` (every write of the list head, with the interrupt state): all
+  on the main thread, so not an interrupt race. The fix: an INT3 on the walk's `mov ebx, [ebp]` (obj1+0x1358b) checks the node
+  is still in the list; if not, the pass ends through the function's own exit (obj1+0x1359c, which clears the busy flag) and
+  the rest of the list is handled by the next update moments later. Logged: each pass ended (first 5), and every 30 s the
+  count. The game waits for sounds in a loop that runs this walk every few microseconds, so the INT3 handler must deliver
+  pending interrupts itself (`sstep_settle`: the timer thread's trap flag is lost while the thread sits in the handler; without
+  it no tick or sound callback ran, the awaited sound never ended and the game stopped at start-up). The COUNT and SNDLIST
+  test hooks had the same flaw and do the same now. Result: 24 combat runs with Worf fighting, no crash; in 3 of them the
+  check ended a pass (each would have been this crash).
 - Test helpers: `ms:S:secs` (log both ships' shields, weapons, positions, Worf's destination and AI timers once a second),
   `STTNG_HOST_COUNT=off,...` (count hits on obj1 offsets holding a push ebx or a call), `STTNG_HOST_NOTURN` (leave ship
   turning to the game).
