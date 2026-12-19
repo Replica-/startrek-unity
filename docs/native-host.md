@@ -392,3 +392,29 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   the game gets the rest. Not yet checked: ships that are destroyed or leave (they may stay listed), and fights with
   several ships of one kind (numbered "Garidian Warbird 1", "2"). Test steps `ms:U:` (click the bridge's tactical console until
   tactical is up), `ms:R:` (click the first red marker in the grid), `ms:X:` (log ships, retarget the Enterprise).
+- **WIDESCREEN.** Options panel button and `[video] widescreen` (default on when the primary monitor is wider than 4:3). The
+  picture becomes 854x480; screens other than tactical are shown 4:3 in the middle. Tactical gets its own layout, with a 3D view
+  the game itself draws wider and at the window's resolution:
+  - The 3D renderer is set up by obj1+0x8a6cf from the view block at obj2+0x7838c (x0, y0, x1, y1, width, height, offset; the
+    tactical split view is 319,23 320x220, FULL is 0,19 641x278): buffer base 0x1214ac = back buffer [0x1534c] + offset, pitch
+    0x1214c0 (640), size 0x1214c4 x 0x1214c8; the depth buffer is sized from those. An INT3 on its call to obj1+0xacc68 points the
+    320x220 view at a host buffer (pitch 2048) at 534x220 times the window scale (up to 3x).
+  - obj1+0xa99b4(fov): focal length = half the view width / tan(fov/2), fov in 1/16384 turns (0xaab = 60 degrees); the vertical
+    scale follows the height, so a wider view would stretch. The host's INT3 there widens the angle instead (88 degrees at 534
+    wide), which keeps the original scale and shows more to the sides.
+  - The tactical frame (obj1+0x72980) clears the game's view (0x4a94), draws the stars (0x75356), then starts the 3D frame
+    (call 0xacd34 at obj1+0x729d3). The INT3 there keeps the finished frame for display and starts the next one from the game's
+    stars, placed by their offset from the middle and repeated every 320 pixels for the wider sides.
+  - The layout: top bar extended; grid, arrows and the bottom strip as they are; the 3D view 534x220 at 319,23 (drawn by the
+    host at full resolution over the scaled picture); the weapons row moved under the view's middle; an Enterprise panel at
+    640,296: shield sections as arcs around a top view of the ship and as bars, and a systems figure. Pointer positions are mapped
+    back to the game's (`wide_map`); clicks on the host's own parts don't reach the game.
+  - Ship systems: `[obj2+0x996a8]+0x20` is the Enterprise's system list, 0x9c bytes each, name first, +0x30 current power
+    (shields: x100 / 1.334 = the MW the status box shows), +0x34 capacity after damage, +0x38 design maximum; the shield sections
+    are entries obj2+0x77f1c[0..7] (Dorsal Fore, Ventral Fore, Nacelle Port, Lateral, Nacelle Stb, Engineering, Dorsal Aft,
+    Ventral Aft). SYSTEMS = average capacity/design of entries 8-31 (sensors, phasers, torpedoes, tractors, life support,
+    computer cores, engines); no hull figure found yet.
+  - Not done: stars in the wider sides repeat the middle's; phaser beams or other 2D drawn into the game's view after the 3D
+    frame would be lost (not seen yet); the render size is chosen when tactical starts (resize then re-enter).
+  - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
+    save the full-resolution view).

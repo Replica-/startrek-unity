@@ -380,7 +380,9 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100 };
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0 };
+/* wide: WIDESCREEN, a 16:9 picture (854x480) with a wider tactical screen; other screens are shown 4:3 in the middle.
+ * Default on when the primary monitor is wider than 4:3. */
 /* combat: frame cap for tactical (frames per second, 0 = none), ini only. The host holds each new tactical frame (the game
  * redraws banks 0-3 in turn) back to its time slot. No longer needed for ship turning, which turn_scale ties to elapsed time.
  * turn: TURN SPEED in percent; 100 = ships turn per second what they turned per frame at 20 frames a second. */
@@ -404,6 +406,8 @@ static void opt_load(void)
     if (g_opt.turn < 25 || g_opt.turn > 400) g_opt.turn = 100;
     if (g_opt.aspect < 0 || g_opt.aspect > 2) g_opt.aspect = 1;
     if (g_opt.volume < 0 || g_opt.volume > 100) g_opt.volume = 100;
+    {   int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
+        g_opt.wide = GetPrivateProfileIntA("video", "widescreen", sy > 0 && sx * 3 > sy * 4 + sy / 8, g_ini) != 0; }
 }
 static void opt_save(void)
 {
@@ -411,7 +415,7 @@ static void opt_save(void)
 #define OPT_W(sec, key, val) (snprintf(v, sizeof v, "%d", (val)), WritePrivateProfileStringA(sec, key, v, g_ini))
     OPT_W("video", "fullscreen", g_opt.fullscreen); OPT_W("video", "aspect", g_opt.aspect); OPT_W("video", "smooth", g_opt.smooth);
     OPT_W("audio", "volume", g_opt.volume); OPT_W("audio", "mute", g_opt.mute); OPT_W("game", "intro_movies", g_opt.intro);
-    OPT_W("game", "combat_fps_cap", g_opt.combat); OPT_W("game", "turn_speed", g_opt.turn);
+    OPT_W("game", "combat_fps_cap", g_opt.combat); OPT_W("game", "turn_speed", g_opt.turn); OPT_W("video", "widescreen", g_opt.wide);
 #undef OPT_W
 }
 static volatile int g_paused;                                   /* the options panel is open: no ticks, no sound, no input */
@@ -551,6 +555,12 @@ static volatile unsigned g_frames_shown;
 /* Combat frame cap: is the switch to bank 0 (a new frame) early for its slot? Then the INT 10h is not done but retried a
  * millisecond later (the game re-executes it), so clock ticks and other interrupts are still delivered while it waits. */
 static volatile int g_int_retry;
+/* WIDESCREEN tactical view: the game draws its 3D view into this buffer (pitch WBUF_P) at g_wide_w x g_wide_h, the size of the
+ * wide layout's view (WV_W x WV_H in 854x480 picture pixels) times the window's scale. */
+enum { WBUF_P = 2048, WBUF_H = 1024, WV_X = 319, WV_Y = 23, WV_W = 534, WV_H = 220 };
+static uint8_t g_wbuf[WBUF_P * (WBUF_H + 8)], g_wshow[WBUF_P * WBUF_H]; static volatile int g_wide_w, g_wide_h;
+static volatile int g_wide_on, g_wide_patched; static volatile unsigned g_wide_frames; static SRWLOCK g_wide_lock = SRWLOCK_INIT;
+static volatile float g_out_k = 1.0f;                  /* window pixels per picture pixel (display thread) */
 static volatile int g_hw_n, g_hw_reset; static volatile uint32_t g_hw_addr[4], g_hw_hits[4];   /* testing: hardware write breakpoints */
 static void watch_angles(void)          /* "ms:A:": move the breakpoints to the angles (+0xc..+0x14) of the busiest matrix's object */
 {
@@ -638,6 +648,8 @@ static void input_mouse(int px, int py, uint32_t buttons)
 }
 static void menu_open(int on); static int menu_pointer(int px, int py, uint32_t buttons);
 /* STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..." drives input without any window messages (headless testing). */
+enum { MAP_GAME, MAP_VIEW, MAP_HOST };                  /* WIDESCREEN layout (below): who draws the pointer at a picture position */
+static int wide_map(int x, int y, int *gx, int *gy); static volatile int g_cv_x, g_cv_y;
 static void input_script(void)
 {
     static const char *sp; static DWORD t0; static int init;
@@ -710,6 +722,12 @@ static void input_script(void)
                 for (int i = 0; i < ns; i++) if (ships[i] != cur) { *(uint32_t *)(uintptr_t)(ent + 0x548) = ships[i]; LOG("Enterprise target %08x -> %08x\n", cur, ships[i]); break; }
             }
         }
+        else if (kind == 'W') {                     /* "ms:W:x:y:b": pointer at x,y of the picture (854 wide with WIDESCREEN), as from the window */
+            sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); int gx, gy, reg = wide_map(a, b, &gx, &gy); g_cv_x = a; g_cv_y = b;
+            LOG("picture %d,%d -> game %d,%d (%s)\n", a, b, gx, gy, reg == MAP_GAME ? "game" : reg == MAP_VIEW ? "view" : "host");
+            if (reg == MAP_HOST) c2 = 0;
+            if (!menu_pointer(gx, gy, c2)) input_mouse(gx, gy, c2);
+        }
         else if (kind == 'M') { n = 0; find_matrices(); }
         else if (kind == 'A') { n = 0; watch_angles(); }
         else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); if (!menu_pointer(a, b, c2)) input_mouse(a, b, c2); }
@@ -717,13 +735,16 @@ static void input_script(void)
         LOG("script input: %c at %ums\n", kind, ms);
     }
 }
-/* Where the 640x480 picture goes in the client area, for the chosen aspect mode. */
+/* The picture the window shows: 640x480, or 854x480 with WIDESCREEN. */
+enum { CV_WIDE = 854, CV_PILLAR = (854 - 640) / 2 };
+static int canvas_w(void) { return g_opt.wide ? CV_WIDE : 640; }
+/* Where the picture goes in the client area, for the chosen aspect mode. */
 static RECT disp_dest(HWND h)
 {
-    RECT cr; GetClientRect(h, &cr); int cw = cr.right, ch = cr.bottom, w = cw, hh = ch;
-    if (g_opt.aspect == 1) { if (cw * 3 > ch * 4) w = ch * 4 / 3; else hh = cw * 3 / 4; }
-    else if (g_opt.aspect == 2) { int k = cw / 640 < ch / 480 ? cw / 640 : ch / 480; if (k < 1) k = 1; w = 640 * k; hh = 480 * k;
-        if (w > cw || hh > ch) { if (cw * 3 > ch * 4) { w = ch * 4 / 3; hh = ch; } else { w = cw; hh = cw * 3 / 4; } } }
+    RECT cr; GetClientRect(h, &cr); int cw = cr.right, ch = cr.bottom, w = cw, hh = ch, W = canvas_w();
+    if (g_opt.aspect == 1) { if (cw * 480 > ch * W) w = ch * W / 480; else hh = cw * 480 / W; }
+    else if (g_opt.aspect == 2) { int k = cw / W < ch / 480 ? cw / W : ch / 480; if (k < 1) k = 1; w = W * k; hh = 480 * k;
+        if (w > cw || hh > ch) { if (cw * 480 > ch * W) { w = ch * W / 480; hh = ch; } else { w = cw; hh = cw * 480 / W; } } }
     RECT r = { (cw - w) / 2, (ch - hh) / 2, (cw - w) / 2 + w, (ch - hh) / 2 + hh }; return r;
 }
 static volatile LONG g_disp_dirty = 1;                  /* client area must be cleared (borders) before the next frame */
@@ -750,13 +771,13 @@ static void disp_window_scale(HWND h, int k)
 {
     if (g_opt.fullscreen) { g_opt.fullscreen = 0; disp_apply_fullscreen(h); }
     ShowWindow(h, SW_RESTORE);
-    RECT r = { 0, 0, 640 * k, 480 * k }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    RECT r = { 0, 0, canvas_w() * k, 480 * k }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     SetWindowPos(h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
     g_disp_dirty = 1;
 }
 /* ---- Options panel (OPTIONS on the game's Esc panel), drawn into the game picture in the style of the game's own pause panel: grey frame, black screen
  * with a blue LCARS border and blue rounded items, grey buttons with pale yellow labels below. 640x480 coordinates. ---- */
-enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_COMBAT, OB_QUIT, OB_RESUME };
+enum { OB_FULL = 1, OB_SCALE, OB_SMOOTH, OB_WIN, OB_VOL, OB_MUTE, OB_INTRO, OB_COMBAT, OB_QUIT, OB_RESUME, OB_WIDE };
 static struct { RECT r; int id; } g_ob[16]; static int g_nob;
 static int g_menu_hover;
 static uint32_t g_ovl[640 * 480];                      /* the panel, 0xFF00FF where the game shows through */
@@ -867,8 +888,10 @@ static void menu_render(void)
     menu_button(dc, fbtn, OB_INTRO, BX0, BY + 50, BXM - 6, BY + 90, in, g_opt.intro, g_menu_hover == OB_INTRO);
     char cs[40]; snprintf(cs, sizeof cs, "TURN SPEED %d%%", g_opt.turn);
     menu_button(dc, fbtn, OB_COMBAT, BXM + 6, BY + 50, BX1, BY + 90, cs, g_opt.turn != 100, g_menu_hover == OB_COMBAT);
-    menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + 140, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
-    menu_button(dc, fbtn, OB_RESUME, BX1 - 160, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME);
+    {   int bw = (BX1 - BX0 - 12) / 3;
+        menu_button(dc, fbtn, OB_QUIT, BX0, BY + 100, BX0 + bw, BY + 140, "QUIT GAME", 0, g_menu_hover == OB_QUIT);
+        menu_button(dc, fbtn, OB_WIDE, BX0 + bw + 6, BY + 100, BX1 - bw - 6, BY + 140, "WIDESCREEN", g_opt.wide, g_menu_hover == OB_WIDE);
+        menu_button(dc, fbtn, OB_RESUME, BX1 - bw, BY + 100, BX1, BY + 140, "RESUME", 1, g_menu_hover == OB_RESUME); }
     GdiFlush();
     for (int i = 0; i < 640 * 480; i++) g_ovl[i] = bits[i] & 0xFFFFFF;
     g_ovl_dirty = 0;
@@ -921,6 +944,16 @@ static volatile int g_ptr_x = 320, g_ptr_y = 240;       /* pointer position in 6
 static const char *const g_arrow[16] = {
     "oo", "oxo", "oxxo", "oxxxo", "oxxxxo", "oxxxxxo", "oxxxxxxo", "oxxxxxxxo", "oxxxxxxxxo", "oxxxxxooooo",
     "oxxoxxo", "oxo.oxxo", "oo..oxxo", ".....oxxo", ".....oxxo", "......ooo" };
+static void pointer_draw_s(uint32_t *buf, int w, int h, int x0, int y0, int k)   /* any buffer (pitch w), k times as big */
+{
+    for (int y = 0; y < 16 * k; y++) for (int x = 0; x < 11 * k; x++) {
+        int ay = y / k, ax = x / k; if ((int)strlen(g_arrow[ay]) <= ax) continue;
+        int X = x0 + x, Y = y0 + y; char c = g_arrow[ay][ax];
+        if (c == '.' || X < 0 || X >= w || Y < 0 || Y >= h) continue;
+        buf[Y * w + X] = c == 'o' ? 0xFFFFFF : 0x000000;
+    }
+}
+static volatile int g_cv_x = 427, g_cv_y = 240;         /* pointer position in the picture (854 or 640 wide) */
 static void pointer_draw(uint32_t *px, int x0, int y0)
 {
     for (int y = 0; y < 16; y++) for (int x = 0; g_arrow[y][x]; x++) {
@@ -1051,6 +1084,130 @@ static void targets_draw(uint32_t *px)
     GdiFlush();
     for (int y = 0; y < h; y++) for (int x = 0; x < TL_W; x++) px[(TL_Y0 + y) * 640 + TL_X0 + x] = bits[y * TL_W + x] & 0xFFFFFF;
 }
+/* ---- WIDESCREEN layout (854x480 picture). Other screens: the 640x480 picture in the middle. Tactical, while the game draws
+ * its view into the host's buffer: the game's screen rearranged around a wider 3D view:
+ *   top bar: game x 0-599 as is, the bar's end (game x 600-639) at 814-853, plain bar between;
+ *   left of x 318 (grid, arrows, view frame) and the bottom strip left of x 640: as is;
+ *   3D view: x 319-852, y 23-242 (534x220) with the frame lines extended;
+ *   weapons row (game x 316-639, y 247-295): moved 107 right, under the middle of the view;
+ *   x 640-853, y 296-479: the Enterprise panel (shields, systems). ---- */
+static volatile int g_layout;                           /* 0: 640x480, 1: 854 wide with the game in the middle, 2: wide tactical */
+static int wide_map(int x, int y, int *gx, int *gy)     /* picture position -> game position, and who draws the pointer there */
+{
+    int L = g_layout;
+    if (L == 0) { *gx = x; *gy = y; return MAP_GAME; }
+    if (L == 1) { *gx = x - CV_PILLAR; *gy = y; return x >= CV_PILLAR && x < CV_PILLAR + 640 ? MAP_GAME : MAP_HOST; }
+    *gy = y;
+    if (y < 21) { *gx = x < 600 ? x : x >= 814 ? x - 214 : 605; return MAP_GAME; }
+    if (y < 296 && x < 318) { *gx = x; return MAP_GAME; }
+    if (y < 247) { int g = 479 + x - (WV_X + WV_W / 2); *gx = g < 319 ? 319 : g > 638 ? 638 : g; return MAP_VIEW; }
+    if (y < 296) { if (x >= 423 && x < 747) { *gx = x - 107; return MAP_GAME; } *gx = 479; *gy = 133; return MAP_HOST; }
+    if (x < 640) { *gx = x; return MAP_GAME; }
+    *gx = 479; *gy = 133; return MAP_HOST;
+}
+static void ent_panel_draw(uint32_t *cv, int x0, int y0)          /* the Enterprise panel, 214x184 at (x0, y0) of the picture */
+{
+    enum { PW = 214, PH = 184 };
+    static HDC dc; static uint32_t *bits; static HFONT ft, fs, fb; static DWORD last; static int drawn;
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        ft = menu_font(15, FW_SEMIBOLD, 0); fs = menu_font(12, FW_NORMAL, 0); fb = menu_font(14, FW_SEMIBOLD, 0);
+    }
+    if (!drawn || GetTickCount() - last > 200) {
+        last = GetTickCount(); drawn = 1;
+        int cur[8] = {0}, cap[8] = {0}, des[8] = {0}, ok = 0; double sysint = 0; int nsys = 0;
+        uint32_t o2 = g_obj[1].base, so = *(uint32_t *)(uintptr_t)(o2 + 0x996a8);
+        if (so >= 0x30000000u && so < g_dpmi_next && tl_readable(so + 0x20, 4)) {
+            uint32_t arr = *(uint32_t *)(uintptr_t)(so + 0x20);
+            if (arr >= 0x30000000u && tl_readable(arr, 35 * 0x9c)) {
+                ok = 1;
+                for (int i = 0; i < 8; i++) { int ix = *(int32_t *)(uintptr_t)(o2 + 0x77f1c + 4 * i); if (ix < 0 || ix > 34) { ok = 0; break; }
+                    uint32_t r = arr + ix * 0x9c; cur[i] = *(int32_t *)(uintptr_t)(r + 0x30); cap[i] = *(int32_t *)(uintptr_t)(r + 0x34); des[i] = *(int32_t *)(uintptr_t)(r + 0x38); }
+                for (int i = 8; i < 32; i++) { uint32_t r = arr + i * 0x9c; int c2 = *(int32_t *)(uintptr_t)(r + 0x34), d2 = *(int32_t *)(uintptr_t)(r + 0x38);
+                    if (d2 > 0) { sysint += c2 > d2 ? 1.0 : (double)c2 / d2; nsys++; } }
+            }
+        }
+        COLORREF blue = RGB(28, 117, 186), dim = RGB(18, 70, 130);
+        { RECT all = { 0, 0, PW, PH }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k); }
+        menu_round(dc, 1, 1, PW - 1, PH - 1, 16, RGB(0, 0, 0), RGB(70, 160, 230));
+        menu_round(dc, 6, 6, PW - 6, 24, 14, blue, blue);
+        { RECT t = { 14, 6, PW - 10, 24 }; menu_text(dc, ft, "USS ENTERPRISE", t, RGB(0, 0, 0), DT_LEFT); }
+        /* shield charge: green / yellow / red; grey when the section's capacity is gone */
+        COLORREF col[8]; int pct[8];
+        for (int i = 0; i < 8; i++) { pct[i] = cap[i] > 0 ? cur[i] * 100 / cap[i] : 0; if (pct[i] > 100) pct[i] = 100;
+            col[i] = !ok || cap[i] <= 0 ? RGB(70, 70, 70) : pct[i] > 66 ? RGB(60, 220, 90) : pct[i] > 33 ? RGB(240, 210, 40) : RGB(240, 60, 40); }
+        /* the ship from above, bow up, and its shield sections around it */
+        int cx = 54, cy = 91;                               /* the middle of the shield ellipse */
+        HPEN sp = CreatePen(PS_SOLID, 1, RGB(150, 190, 220)); HBRUSH sb = CreateSolidBrush(RGB(20, 40, 60));
+        HGDIOBJ op = SelectObject(dc, sp), ob = SelectObject(dc, sb);
+        MoveToEx(dc, cx - 4, cy + 8, NULL); LineTo(dc, cx - 17, cy + 16); MoveToEx(dc, cx + 4, cy + 8, NULL); LineTo(dc, cx + 17, cy + 16);    /* pylons */
+        RoundRect(dc, cx - 22, cy + 4, cx - 15, cy + 42, 6, 6); RoundRect(dc, cx + 15, cy + 4, cx + 22, cy + 42, 6, 6);                       /* nacelles */
+        Ellipse(dc, cx - 6, cy - 8, cx + 6, cy + 36);                                                                                          /* engineering hull */
+        Rectangle(dc, cx - 3, cy - 16, cx + 3, cy - 4);                                                                                        /* neck */
+        Ellipse(dc, cx - 26, cy - 50, cx + 26, cy - 12);                                                                                       /* saucer */
+        SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(sp); DeleteObject(sb);
+        /* arcs: angle from the bow, clockwise, in degrees; r = radius offset (outer ring dorsal, inner ventral) */
+        static const struct { int s, a0, a1, r; } arcs[] = {
+            {0, -38, 38, 6}, {1, -38, 38, 0}, {3, 44, 82, 3}, {3, 278, 316, 3}, {4, 100, 146, 3}, {2, 214, 260, 3}, {6, 154, 206, 6}, {7, 154, 206, 0} };
+        for (unsigned a = 0; a < sizeof arcs / sizeof arcs[0]; a++) {
+            HPEN p = CreatePen(PS_SOLID, 3, col[arcs[a].s]); HGDIOBJ o = SelectObject(dc, p);
+            int rx = 40 + arcs[a].r, ry = 54 + arcs[a].r, ocy = cy;
+            for (int d = arcs[a].a0; d <= arcs[a].a1; d += 4) { double t = d * 3.14159265358979 / 180.0;
+                int X = cx + (int)(sin(t) * rx), Y = ocy - (int)(cos(t) * ry); if (d == arcs[a].a0) MoveToEx(dc, X, Y, NULL); else LineTo(dc, X, Y); }
+            SelectObject(dc, o); DeleteObject(p);
+        }
+        { HPEN p = CreatePen(PS_SOLID, 2, col[5]); HGDIOBJ o = SelectObject(dc, p); HGDIOBJ b = SelectObject(dc, GetStockObject(NULL_BRUSH));   /* engineering */
+          Ellipse(dc, cx - 10, cy - 12, cx + 10, cy + 40); SelectObject(dc, b); SelectObject(dc, o); DeleteObject(p); }
+        /* the sections as bars */
+        static const char *const nm[8] = { "DORSAL FORE", "VENTRAL FORE", "NACELLE PORT", "LATERAL", "NACELLE STB", "ENGINEERING", "DORSAL AFT", "VENTRAL AFT" };
+        static const int order[8] = { 0, 1, 3, 2, 4, 5, 6, 7 };
+        int tot = 0, totcap = 0;
+        for (int j = 0; j < 8; j++) {
+            int i = order[j], y = 30 + j * 15; char b[8];
+            RECT t = { 108, y - 2, 176, y + 12 }; menu_text(dc, fs, nm[i], t, blue, DT_LEFT);
+            RECT bg = { 108, y + 11, 178, y + 13 }; HBRUSH k = CreateSolidBrush(dim); FillRect(dc, &bg, k); DeleteObject(k);
+            RECT fg = { 108, y + 11, 108 + 70 * pct[i] / 100, y + 13 }; HBRUSH k2 = CreateSolidBrush(col[i]); FillRect(dc, &fg, k2); DeleteObject(k2);
+            snprintf(b, sizeof b, ok && cap[i] > 0 ? "%d%%" : "--", pct[i]);
+            RECT tp = { 176, y - 2, PW - 8, y + 12 }; menu_text(dc, fs, b, tp, col[i], DT_RIGHT);
+            tot += cur[i] > 0 ? cur[i] : 0; totcap += des[i] > 0 ? des[i] : 0;
+        }
+        char l1[40], l2[40];
+        snprintf(l1, sizeof l1, ok && totcap ? "SHIELDS %d%%" : "SHIELDS --", totcap ? tot * 100 / totcap : 0);
+        snprintf(l2, sizeof l2, ok && nsys ? "SYSTEMS %d%%" : "SYSTEMS --", nsys ? (int)(sysint * 100.0 / nsys + 0.5) : 0);
+        menu_round(dc, 6, PH - 26, PW - 6, PH - 6, 14, RGB(0, 0, 0), dim);
+        { RECT t = { 14, PH - 26, PW / 2, PH - 6 }; menu_text(dc, fb, l1, t, RGB(150, 210, 255), DT_LEFT); }
+        { RECT t = { PW / 2, PH - 26, PW - 14, PH - 6 }; menu_text(dc, fb, l2, t, RGB(150, 210, 255), DT_RIGHT); }
+        GdiFlush();
+    }
+    for (int y = 0; y < PH; y++) memcpy(cv + (y0 + y) * CV_WIDE + x0, bits + y * PW, PW * 4);
+}
+/* The wide tactical picture from the game's 640x480 picture px (the game's own small view in it is replaced). */
+static void wide_compose(uint32_t *cv, const uint32_t *px)
+{
+    for (int y = 0; y < 480; y++) {
+        uint32_t *d = cv + y * CV_WIDE; const uint32_t *s = px + y * 640;
+        if (y < 21) { memcpy(d, s, 600 * 4); for (int x = 600; x < 814; x++) d[x] = s[605]; memcpy(d + 814, s + 600, 40 * 4); continue; }
+        if (y < 296) {
+            memcpy(d, s, (y < 247 ? 318 : 316) * 4);
+            if (y < 23 || (y >= 243 && y < 247)) { for (int x = 318; x < 853; x++) d[x] = s[400]; d[853] = s[639]; }
+            else if (y < 247) { for (int x = 318; x < 853; x++) d[x] = 0; d[853] = s[639]; }
+            else { for (int x = 316; x < 854; x++) d[x] = 0; memcpy(d + 423, s + 316, 324 * 4); }
+            continue;
+        }
+        memcpy(d, s, 640 * 4);
+    }
+    /* the view, scaled to the picture (the window gets the full-resolution one on top) */
+    int W = g_wide_w, H = g_wide_h;
+    if (W > 0 && H > 0) {
+        AcquireSRWLockShared(&g_wide_lock);
+        for (int y = 0; y < WV_H; y++) { const uint8_t *s = g_wshow + (y * H / WV_H) * WBUF_P; uint32_t *d = cv + (WV_Y + y) * CV_WIDE + WV_X;
+            for (int x = 0; x < WV_W; x++) { const uint8_t *p = g_pal[s[x * W / WV_W]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
+        ReleaseSRWLockShared(&g_wide_lock);
+    }
+    ent_panel_draw(cv, 640, 296);
+}
 static void menu_open(int on)
 {
     if (on == g_paused) return;
@@ -1065,7 +1222,11 @@ static void menu_action(int id)
     case OB_FULL: g_opt.fullscreen ^= 1; if (h) disp_apply_fullscreen(h); break;
     case OB_SCALE: g_opt.aspect = g_opt.aspect == 1 ? 2 : g_opt.aspect == 2 ? 0 : 1; break;
     case OB_SMOOTH: g_opt.smooth ^= 1; break;
-    case OB_WIN: { static int k = 2; RECT cr; if (h && GetClientRect(h, &cr)) k = cr.right / 640 >= 3 ? 1 : cr.right / 640 + 1; if (h) disp_window_scale(h, k); break; }
+    case OB_WIN: { static int k = 2; RECT cr; if (h && GetClientRect(h, &cr)) k = cr.right / canvas_w() >= 3 ? 1 : cr.right / canvas_w() + 1; if (h) disp_window_scale(h, k); break; }
+    case OB_WIDE: g_opt.wide ^= 1; if (h) { RECT cr; GetClientRect(h, &cr);   /* keep the height, fit the width */
+        if (!g_opt.fullscreen && !IsZoomed(h)) { RECT r = { 0, 0, cr.bottom * canvas_w() / 480, cr.bottom }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+            SetWindowPos(h, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER); } }
+        LOG("widescreen %s\n", g_opt.wide ? "on" : "off"); break;
     case OB_VOL: g_opt.volume = g_opt.volume >= 100 ? 25 : g_opt.volume + 25; g_opt.mute = 0; break;
     case OB_MUTE: g_opt.mute ^= 1; break;
     case OB_INTRO: g_opt.intro ^= 1; break;
@@ -1118,11 +1279,15 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;                                                       /* swallow, incl. Alt (no menu activation) */
     }
     if (m == WM_MOUSEMOVE || (m >= WM_LBUTTONDOWN && m <= WM_RBUTTONUP)) {
-        RECT dr = disp_dest(h); int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
-        int px = ((int)(short)LOWORD(l) - dr.left) * 640 / (dw ? dw : 1), py = ((int)(short)HIWORD(l) - dr.top) * 480 / (dh ? dh : 1);
-        uint32_t b = g_mb;
-        if (m == WM_LBUTTONDOWN) b |= 1; else if (m == WM_LBUTTONUP) b &= ~1u; else if (m == WM_RBUTTONDOWN) b |= 2; else if (m == WM_RBUTTONUP) b &= ~2u;
-        if (!menu_pointer(px, py, b)) input_mouse(px, py, b);
+        RECT dr = disp_dest(h); int dw = dr.right - dr.left, dh = dr.bottom - dr.top, W = g_layout ? CV_WIDE : 640;
+        int cx = ((int)(short)LOWORD(l) - dr.left) * W / (dw ? dw : 1), cy = ((int)(short)HIWORD(l) - dr.top) * 480 / (dh ? dh : 1);
+        g_cv_x = cx < 0 ? 0 : cx >= W ? W - 1 : cx; g_cv_y = cy < 0 ? 0 : cy > 479 ? 479 : cy;
+        int px, py, reg = wide_map(g_cv_x, g_cv_y, &px, &py);
+        static uint32_t hostb, b = 0;                    /* buttons pressed over the host's own parts don't reach the game */
+        if (m == WM_LBUTTONDOWN) { b |= 1; if (reg == MAP_HOST) hostb |= 1; } else if (m == WM_LBUTTONUP) { b &= ~1u; hostb &= ~1u; }
+        else if (m == WM_RBUTTONDOWN) { b |= 2; if (reg == MAP_HOST) hostb |= 2; } else if (m == WM_RBUTTONUP) { b &= ~2u; hostb &= ~2u; }
+        uint32_t bg = b & ~hostb;
+        if (!menu_pointer(px, py, bg)) input_mouse(px, py, bg);
         return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -1132,7 +1297,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
     (void)unused;
     WNDCLASSA wc = {0}; wc.lpfnWndProc = disp_wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "sttng_host"; wc.hCursor = NULL; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassA(&wc);
-    RECT r = {0, 0, 1280, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    RECT r = {0, 0, canvas_w() * 2, 960}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     int headless = getenv("STTNG_HOST_HEADLESS") != NULL;           /* testing: window is never shown, frames can still be captured */
     HWND hw = CreateWindowA("sttng_host", "Star Trek: The Next Generation - A Final Unity (native host)", WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
@@ -1186,12 +1351,41 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             {   int x = g_ptr_x, y = g_ptr_y;                    /* our button or panel covers the game's pointer: draw it on top */
                 int over_btn = g_pause_shown && !g_paused && x + 11 > g_pause_btn.left && x < g_pause_btn.right && y + 16 > g_pause_btn.top && y < g_pause_btn.bottom;
                 if (g_paused || over_btn || over_tl) pointer_draw(px, x, y); }
+            /* WIDESCREEN: the 854-wide picture (the game in the middle, or the wide tactical layout) */
+            int L = !g_opt.wide ? 0 : g_tactical && g_wide_on && !g_paused && !g_pause_shown && vm->bpp == 8 ? 2 : 1;
+            if (L != g_layout) { g_layout = L; g_disp_dirty = 1; LOG("picture layout %d\n", L); }
+            static uint32_t cv[CV_WIDE * 480]; const uint32_t *out = px; int OW = 640;
+            int hostptr = 0, vptr = 0;
+            if (L) {
+                int gx, gy, reg = wide_map(g_cv_x, g_cv_y, &gx, &gy);
+                if (L == 2) wide_compose(cv, px);
+                else { memset(cv, 0, sizeof cv); for (int y = 0; y < 480; y++) memcpy(cv + y * CV_WIDE + CV_PILLAR, px + y * 640, 640 * 4); }
+                hostptr = reg == MAP_HOST; vptr = reg == MAP_VIEW && L == 2;
+                if (hostptr) pointer_draw_s(cv, CV_WIDE, 480, g_cv_x, g_cv_y, 1);
+                out = cv; OW = CV_WIDE;
+            }
             RECT cr, dr = disp_dest(hw); GetClientRect(hw, &cr);
             if (InterlockedExchange(&g_disp_dirty, 0)) FillRect(dc, &cr, (HBRUSH)GetStockObject(BLACK_BRUSH));
             int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
-            int sharp = !g_opt.smooth || (dw % 640 == 0 && dh % 480 == 0 && dw / 640 == dh / 480);   /* exact multiples need no filtering */
+            g_out_k = dh / 480.0f;
+            int sharp = !g_opt.smooth || (dw % OW == 0 && dh % 480 == 0 && dw / OW == dh / 480);   /* exact multiples need no filtering */
             SetStretchBltMode(dc, sharp ? COLORONCOLOR : HALFTONE); if (!sharp) SetBrushOrgEx(dc, 0, 0, NULL);
-            StretchDIBits(dc, dr.left, dr.top, dw, dh, 0, 0, 640, 480, px, &bi, DIB_RGB_COLORS, SRCCOPY);
+            BITMAPINFO bo = bi; bo.bmiHeader.biWidth = OW;
+            StretchDIBits(dc, dr.left, dr.top, dw, dh, 0, 0, OW, 480, out, &bo, DIB_RGB_COLORS, SRCCOPY);
+            if (L == 2) {                                         /* the 3D view at the game's full drawing resolution on top */
+                static uint32_t vb[WBUF_P * WBUF_H]; int W = g_wide_w, H = g_wide_h;
+                if (W > 0 && H > 0) {
+                    AcquireSRWLockShared(&g_wide_lock);
+                    for (int y = 0; y < H; y++) { const uint8_t *s = g_wshow + y * WBUF_P; uint32_t *d = vb + y * W;
+                        for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[s[x]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
+                    ReleaseSRWLockShared(&g_wide_lock);
+                    int vx0 = dr.left + WV_X * dw / OW, vy0 = dr.top + WV_Y * dh / 480, vx1 = dr.left + (WV_X + WV_W) * dw / OW, vy1 = dr.top + (WV_Y + WV_H) * dh / 480;
+                    if (vptr) pointer_draw_s(vb, W, H, (g_cv_x - WV_X) * W / WV_W, (g_cv_y - WV_Y) * H / WV_H, H / WV_H > 1 ? H / WV_H : 1);
+                    BITMAPINFO bv = bi; bv.bmiHeader.biWidth = W; bv.bmiHeader.biHeight = -H;
+                    SetStretchBltMode(dc, g_opt.smooth && (vx1 - vx0 != W) ? HALFTONE : COLORONCOLOR); SetBrushOrgEx(dc, 0, 0, NULL);
+                    StretchDIBits(dc, vx0, vy0, vx1 - vx0, vy1 - vy0, 0, 0, W, H, vb, &bv, DIB_RGB_COLORS, SRCCOPY);
+                }
+            }
             g_frames_shown++;
             if (getenv("STTNG_HOST_PRESENTSTATS")) {             /* testing: log the time of every present whose picture changed */
                 static uint32_t lasth; uint32_t h = 2166136261u; for (int i = 0; i < 640 * 480; i += 7) h = (h ^ px[i]) * 16777619u;
@@ -1207,8 +1401,15 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             if (shot && (!taconly || g_tactical) && g_frames_shown % every == 0 && g_frames_shown >= (unsigned)from && nsaved++ < (taconly ? 3000u : every == 120 ? 60u : 400u)) {
                 char fn[300]; snprintf(fn, sizeof fn, "%s%u.bmp", shot, g_frames_shown);
                 FILE *f = fopen(fn, "wb");
-                if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + sizeof px, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biHeight = -480;
-                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(px, 1, sizeof px, f); fclose(f); LOG("saved %s (mode %x) tick %u\n", fn, g_cur_mode, *(volatile uint32_t *)(uintptr_t)0x04149554u); }
+                if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + OW * 480 * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = OW; ih.biHeight = -480;
+                         fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(out, 1, OW * 480 * 4, f); fclose(f); LOG("saved %s (mode %x) tick %u\n", fn, g_cur_mode, *(volatile uint32_t *)(uintptr_t)0x04149554u); }
+                if (L == 2 && getenv("STTNG_HOST_SHOTVIEW")) {  /* testing: also the 3D view at its drawing resolution */
+                    int W = g_wide_w, H = g_wide_h; static uint32_t wpx[WBUF_P * WBUF_H];
+                    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[g_wshow[y * WBUF_P + x]]; wpx[y * W + x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
+                    snprintf(fn, sizeof fn, "%s%uw.bmp", shot, g_frames_shown); f = fopen(fn, "wb");
+                    if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + W * H * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = W; ih.biHeight = -H;
+                             fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(wpx, 1, W * H * 4, f); fclose(f); }
+                }
             }
         }
         DwmFlush();                                      /* wait for the compositor: one frame per monitor refresh */
@@ -2096,6 +2297,60 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x7c1e4) {
         turn_scale(c); deliver_pending(c); return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x8a731 && g_wide_patched) {
+        /* the 3D renderer is being set up (obj1+0x8a6cf): with WIDESCREEN, the tactical view (320x220) goes to the host's buffer */
+        uint32_t o2 = g_obj[1].base; uint32_t *rw = (uint32_t *)(uintptr_t)(o2 + 0x1214c4), *rh = (uint32_t *)(uintptr_t)(o2 + 0x1214c8);
+        if (g_opt.wide && *rw == 0x140 && *rh == 0xdc) {
+            float k = g_out_k; if (k < 1.0f) k = 1.0f; if (k > 3.0f) k = 3.0f; if (k * WV_W > WBUF_P) k = (float)WBUF_P / WV_W;
+            g_wide_w = (int)(WV_W * k) & ~3; g_wide_h = (int)(WV_H * k) & ~3;
+            *rw = g_wide_w; *rh = g_wide_h; *(uint32_t *)(uintptr_t)(o2 + 0x1214c0) = WBUF_P;
+            *(uint32_t *)(uintptr_t)(o2 + 0x1214ac) = (uint32_t)(uintptr_t)g_wbuf; g_wide_on = 1;
+            memset(g_wbuf, 0, sizeof g_wbuf); memset(g_wshow, 0, sizeof g_wshow);
+            LOG("widescreen: tactical view drawn at %dx%d\n", g_wide_w, g_wide_h);
+        } else g_wide_on = 0;
+        uint32_t tgt = c->Eip + 5 + *(int32_t *)(uintptr_t)(c->Eip + 1);   /* do the call it replaced */
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = tgt;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0xa99b4 && g_wide_patched) {
+        /* obj1+0xa99b4(fov): focal length = half the view's width / tan(fov/2), fov in 1/16384 turns (0xaab = 60 degrees). A
+         * wider view keeps the original scale (the 320x220 view's focal length, times its height ratio) by a wider angle. */
+        uint32_t *arg = (uint32_t *)(uintptr_t)(c->Esp + 4);
+        if (g_wide_on && *arg == 0xaab) {
+            double f = 160.0 / tan(30.0 * 3.14159265358979 / 180.0) * g_wide_h / 220.0;
+            double a = 2.0 * atan((g_wide_w / 2.0) / f);
+            *arg = (uint32_t)(a / (2.0 * 3.14159265358979) * 16384.0 + 0.5);
+            static int n; if (n++ < 4) LOG("3D view: field of view 0xaab -> %#x (%.1f degrees)\n", *arg, a * 180.0 / 3.14159265358979);
+        }
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip += 1;          /* the push ebx it replaced */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x729d3 && g_wide_patched) {
+        if (g_wide_on) {    /* a new tactical frame: keep the finished one for display, then start this one from the game's stars */
+            int W = g_wide_w, H = g_wide_h;
+            AcquireSRWLockExclusive(&g_wide_lock);
+            for (int y = 0; y < H; y++) memcpy(g_wshow + y * WBUF_P, g_wbuf + y * WBUF_P, W);
+            g_wide_frames++; ReleaseSRWLockExclusive(&g_wide_lock);
+            for (int y = 0; y < H; y++) memset(g_wbuf + y * WBUF_P, 0, W);
+            /* The game has just cleared its own (small) view and drawn the stars there. The wide view has the same scale, so a
+             * star keeps its offset from the middle; the stars are repeated every 320 pixels to fill the wider sides. */
+            uint32_t o2 = g_obj[1].base; const uint8_t *bb = (const uint8_t *)(uintptr_t)*(uint32_t *)(uintptr_t)(o2 + 0x1534c);
+            int vx = *(int32_t *)(uintptr_t)(o2 + 0x7838c), vy = *(int32_t *)(uintptr_t)(o2 + 0x78390), vw = *(int32_t *)(uintptr_t)(o2 + 0x7839c), vh = *(int32_t *)(uintptr_t)(o2 + 0x783a0);
+            float k = (float)H / WV_H; int sz = k >= 1.75f ? 2 : 1, per = (int)(vw * k);
+            if (bb && vw > 0 && vh > 0 && vx + vw <= 641 && vy + vh <= 480 && per > 0)
+                for (int y = 0; y < vh; y++) for (int x = 0; x < vw && vx + x < 640; x++) {
+                    uint8_t p = bb[(vy + y) * 640 + vx + x]; if (!p) continue;
+                    int Y = H / 2 + (int)((y - vh / 2) * k), X0 = W / 2 + (int)((x - vw / 2) * k);
+                    if (Y < 0 || Y + sz > H) continue;
+                    while (X0 - per >= 0) X0 -= per;
+                    for (int X = X0; X + sz <= W; X += per) if (X >= 0)
+                        for (int dy = 0; dy < sz; dy++) for (int dx = 0; dx < sz; dx++) g_wbuf[(Y + dy) * WBUF_P + X + dx] = p;
+                }
+        }
+        uint32_t tgt = c->Eip + 5 + *(int32_t *)(uintptr_t)(c->Eip + 1);
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = tgt;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (g_hw_n) {                                                   /* testing: hardware write breakpoints (script "ms:M:") */
         if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP && (c->Dr6 & 0xF)) {
             static unsigned logged; uint32_t wo; const char *wr = region_of(c->Eip, &wo);
@@ -2316,6 +2571,17 @@ int main(int argc, char **argv)
         uint8_t *tp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x7c1e4);
         if (!memcmp(tp, want, sizeof want)) { tp[0] = 0xCC; LOG("turning: ship turns scaled by elapsed time (obj1+0x7c1e4)\n"); }
         else LOG("warning: unexpected bytes at obj1+0x7c1e4; ship turning stays tied to the frame rate\n");
+    }
+    {   /* WIDESCREEN tactical view. obj1+0x8a6cf sets up the 3D renderer from the view block at obj2+0x7838c (x0, y0, x1, y1,
+         * width, height, offset): buffer base 0x1214ac = back buffer [0x1534c] + y0*640 + x0, pitch 0x1214c0 = 640, size 0x1214c4
+         * x 0x1214c8. INT3s: on its call to obj1+0xacc68 (the host points the 320x220 tactical view at a wider buffer of its own),
+         * on the field-of-view function obj1+0xa99b4 (a wider angle keeps the scale) and on the tactical frame's call to the
+         * renderer's frame start at obj1+0x729d3 (after the game cleared its view and drew the stars: the host keeps the finished
+         * frame and starts the next one from those stars). */
+        static const uint8_t vwant[] = { 0x53, 0x56, 0x83, 0xEC, 0x24 };
+        uint8_t *tp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x8a731), *fp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x729d3), *vp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0xa99b4);
+        if (tp[0] == 0xE8 && fp[0] == 0xE8 && !memcmp(vp, vwant, sizeof vwant)) { tp[0] = fp[0] = vp[0] = 0xCC; g_wide_patched = 1; LOG("widescreen: tactical view hooks installed (%s)\n", g_opt.wide ? "on" : "off"); }
+        else LOG("warning: unexpected bytes at the 3D view setup; no wide tactical view\n");
     }
     g_code_snap = malloc(g_obj[0].vsize);
     if (g_code_snap) memcpy(g_code_snap, (void *)(uintptr_t)g_obj[0].base, g_obj[0].vsize);
