@@ -384,3 +384,11 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   `STTNG_HOST_SHOTFROM`, `STTNG_HOST_SAMPLE=<ms>`. In tactical, turning with the arrow keys needs DELEGATE off.
 - Test helpers: `STTNG_HOST_PORTLOG` (port reads), `STTNG_HOST_FRAMELOG` (game clock at each frame start),
   `STTNG_HOST_THROTTLE=<ms>` (slow the game's drawing after 32 s); saved shots log the game clock.
+- **Tactical target list.** Each ship object (in the DPMI blocks) points at its description at +0x14 (`USS Enterprise NCC-1701-D\n...`,
+  `Garidian Warbird class ship.\n...`, with a literal backslash-n) and at the ship it aims at at +0x548. The Enterprise's +0x548
+  is the target the SENSORS panel shows (setting it switches SENSORS at once). The host finds the ships once a second while
+  tactical is up (description pointer at a string start, target 0 or another ship), lists the others in a TARGETS panel over
+  the grid's top-left corner and, on a click, writes that ship into the Enterprise's +0x548; the panel takes those clicks,
+  the game gets the rest. Not yet checked: ships that are destroyed or leave (they may stay listed), and fights with
+  several ships of one kind (numbered "Garidian Warbird 1", "2"). Test steps `ms:U:` (click the bridge's tactical console until
+  tactical is up), `ms:R:` (click the first red marker in the grid), `ms:X:` (log ships, retarget the Enterprise).

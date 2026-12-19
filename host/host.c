@@ -648,8 +648,13 @@ static void input_script(void)
         unsigned ms = 0; char kind = 0; int a = 0, b = 0, c2 = 0, n = 0;
         if (sscanf(sp, "%u:%c:%n", &ms, &kind, &n) < 2) { sp = NULL; break; }
         if (GetTickCount() - t0 < ms) break;
-        if (kind == 'T') {                          /* "ms:T:": wait for the tactical screen, then count later times from here */
-            if (!g_tactical) break;
+        if (kind == 'T' || kind == 'U') {           /* "ms:T:": wait for the tactical screen, then count later times from here; */
+            if (!g_tactical) {                      /* "ms:U:" also clicks the bridge's tactical console every 4 s meanwhile */
+                static DWORD lastc; static int down; DWORD now = GetTickCount();
+                if (kind == 'U' && !down && now - lastc > 4000) { lastc = now; down = 1; input_mouse(369, 173, 1); }
+                else if (kind == 'U' && down && now - lastc > 300) { down = 0; input_mouse(369, 173, 0); }
+                break;
+            }
             t0 = GetTickCount() - ms;
         }
         sp += n;
@@ -672,7 +677,39 @@ static void input_script(void)
                 LOG("dumped %s: obj2 %u bytes, then 0x30000000-0x%08x\n", fn, g_obj[1].vsize, g_dpmi_next);
             }
         }
-        else if (kind == 'T') n = 0;
+        else if (kind == 'T' || kind == 'U') n = 0;
+        else if (kind == 'R') {                     /* "ms:R:": click the first red marker in the tactical grid (testing target selection) */
+            n = 0; int fx = -1, fy = -1;
+            for (int y = 22; y < 268 && fx < 0; y++) for (int x = 2; x < 298; x++) {
+                uint8_t ci = g_fb[y * 640 + x]; if (y * 640 + x >= (int)g_bank * 0x10000 && y * 640 + x < (int)g_bank * 0x10000 + 0x10000) ci = ((uint8_t *)(uintptr_t)VIDEO_BASE)[(y * 640 + x) & 0xFFFF];
+                if (g_pal[ci][0] > 40 && g_pal[ci][1] < 24 && g_pal[ci][2] < 24) { fx = x; fy = y; break; }
+            }
+            LOG("red marker in the grid: %d,%d\n", fx, fy);
+            if (fx >= 0) { input_mouse(fx, fy, 0); Sleep(50); input_mouse(fx, fy, 1); Sleep(250); input_mouse(fx, fy, 0); }
+        }
+        else if (kind == 'X') {                     /* "ms:X:": list ship objects (text at +0x14), retarget the Enterprise (+0x548) */
+            n = 0; uint32_t ent = 0, ships[32]; int ns = 0;
+            uint32_t rend = 0;                      /* end of the committed region a is in */
+            for (uint32_t a = 0x30000000u; a + 0x600 < g_dpmi_next && ns < 32; a += 4) {
+                if (a + 0x18 > rend) { MEMORY_BASIC_INFORMATION mi; VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi);
+                    rend = (uint32_t)(uintptr_t)mi.BaseAddress + (uint32_t)mi.RegionSize;
+                    if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) { a = rend - 4; continue; }
+                    if (a + 0x18 > rend) continue; }
+                uint32_t t = *(uint32_t *)(uintptr_t)(a + 0x14);
+                if (t < 0x30000000u || t >= g_dpmi_next - 64) continue;
+                MEMORY_BASIC_INFORMATION mt; VirtualQuery((void *)(uintptr_t)t, &mt, sizeof mt); if (mt.State != MEM_COMMIT) continue;
+                MEMORY_BASIC_INFORMATION mo; VirtualQuery((void *)(uintptr_t)(a + 0x548), &mo, sizeof mo); if (mo.State != MEM_COMMIT) continue;
+                const char *s = (const char *)(uintptr_t)t;
+                if (strncmp(s, "USS Enterprise NCC-1701-D\\n", 27) && !strstr(s, " class ship") && strncmp(s, "Garidian Shuttle", 16)) continue;
+                uint32_t tg = *(uint32_t *)(uintptr_t)(a + 0x548);
+                LOG("ship %08x  target %08x  \"%.40s\"\n", a, tg, s);
+                if (!strncmp(s, "USS Enterprise", 14)) ent = a; else ships[ns++] = a;
+            }
+            if (ent) {
+                uint32_t cur = *(uint32_t *)(uintptr_t)(ent + 0x548);
+                for (int i = 0; i < ns; i++) if (ships[i] != cur) { *(uint32_t *)(uintptr_t)(ent + 0x548) = ships[i]; LOG("Enterprise target %08x -> %08x\n", cur, ships[i]); break; }
+            }
+        }
         else if (kind == 'M') { n = 0; find_matrices(); }
         else if (kind == 'A') { n = 0; watch_angles(); }
         else { sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); if (!menu_pointer(a, b, c2)) input_mouse(a, b, c2); }
@@ -915,6 +952,105 @@ static void pause_button_draw(uint32_t *px, int hover)
     }
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[(g_pause_btn.top + y) * 640 + g_pause_btn.left + x] = bits[y * W + x] & 0xFFFFFF;
 }
+/* Tactical target list. Each ship object in the DPMI blocks points at its description at +0x14 ("USS Enterprise NCC-1701-D\n...",
+ * "Garidian Warbird class ship.\n...") and at the ship it is aiming at at +0x548. The Enterprise's +0x548 is the target the
+ * SENSORS panel shows and Worf fires at. The host finds the ships once a second while tactical is up, lists the others over the
+ * top-left corner of the grid and, on a click, makes that ship the Enterprise's target. */
+typedef struct { uint32_t obj, text; char name[40]; } TGT;
+static TGT g_tl[10]; static volatile int g_tl_n; static uint32_t g_tl_ent, g_tl_ent_text; static volatile int g_tl_hover = -1;
+enum { TL_X0 = 6, TL_Y0 = 26, TL_W = 168, TL_HEAD = 20, TL_ROW = 17 };
+static const char g_ent_prefix[] = "USS Enterprise NCC-1701-D\\n";
+static int tl_readable(uint32_t a, uint32_t len)
+{
+    MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi)) return 0;
+    return mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + len <= (uint32_t)(uintptr_t)mi.BaseAddress + (uint32_t)mi.RegionSize;
+}
+static int tl_rows(void) { return g_tl_n ? g_tl_n : 1; }
+static int targets_hit(int x, int y)        /* -2 outside the list, -1 its header, else the row */
+{
+    if (!g_tactical || g_paused || g_pause_shown || !g_tl_ent) return -2;
+    if (x < TL_X0 || x >= TL_X0 + TL_W || y < TL_Y0 || y >= TL_Y0 + TL_HEAD + tl_rows() * TL_ROW + 4) return -2;
+    int r = (y - TL_Y0 - TL_HEAD) / TL_ROW; return y < TL_Y0 + TL_HEAD || r >= g_tl_n ? -1 : r;
+}
+static uint32_t targets_current(void)
+{
+    if (!g_tl_ent || !tl_readable(g_tl_ent, 0x54c) || *(uint32_t *)(uintptr_t)(g_tl_ent + 0x14) != g_tl_ent_text) return 0;
+    return *(uint32_t *)(uintptr_t)(g_tl_ent + 0x548);
+}
+static void targets_select(int r)
+{
+    if (r < 0 || r >= g_tl_n || !targets_current()) return;
+    if (!tl_readable(g_tl[r].obj, 0x54c) || *(uint32_t *)(uintptr_t)(g_tl[r].obj + 0x14) != g_tl[r].text) return;
+    LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), g_tl[r].obj, g_tl[r].name);
+    *(uint32_t *)(uintptr_t)(g_tl_ent + 0x548) = g_tl[r].obj;
+}
+static void targets_scan(void)
+{
+    uint32_t cand[48], ctext[48]; int nc = 0, ent = -1; uint32_t rend = 0, rbase = 0;
+    for (uint32_t a = 0x30000000u; a + 0x54c < g_dpmi_next && nc < 48; a += 4) {
+        if (a + 0x54c > rend || a < rbase) {
+            MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi)) break;
+            rbase = (uint32_t)(uintptr_t)mi.BaseAddress; rend = rbase + (uint32_t)mi.RegionSize;
+            if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) { a = rend - 4; continue; }
+            if (a + 0x54c > rend) { a = rend - 4; continue; }
+        }
+        uint32_t t = *(uint32_t *)(uintptr_t)(a + 0x14);
+        if (t < 0x30000001u || t >= g_dpmi_next - 64 || t >= a && t < a + 0x54c) continue;
+        if (!tl_readable(t - 1, 48)) continue;
+        const char *s = (const char *)(uintptr_t)t;
+        if (s[-1] != 0 || s[0] < 'A' || s[0] > 'Z') continue;
+        int isent = !strncmp(s, g_ent_prefix, sizeof g_ent_prefix - 1);
+        if (!isent && !strstr(s, "\\n")) continue;
+        if (isent && ent < 0) ent = nc;
+        ctext[nc] = t; cand[nc++] = a;
+    }
+    TGT tl[10]; int n = 0;
+    if (ent >= 0) for (int i = 0; i < nc && n < 10; i++) {
+        if (i == ent) continue;
+        uint32_t tg = *(uint32_t *)(uintptr_t)(cand[i] + 0x548); int ok = tg == 0;
+        for (int j = 0; j < nc && !ok; j++) ok = tg == cand[j];
+        if (!ok) continue;
+        if (!strncmp((const char *)(uintptr_t)ctext[i], g_ent_prefix, sizeof g_ent_prefix - 1)) continue;
+        TGT *e = &tl[n++]; e->obj = cand[i]; e->text = ctext[i];
+        const char *s = (const char *)(uintptr_t)ctext[i]; int k = 0;
+        while (k < 39 && s[k] && s[k] != '\\' && s[k] != '.' && s[k] != '\n') { e->name[k] = s[k]; k++; }
+        e->name[k] = 0; char *c = strstr(e->name, " class ship"); if (c) *c = 0;
+    }
+    for (int i = 0; i < n; i++) {                       /* number ships of the same kind */
+        int same = 0, idx = 0; for (int j = 0; j < n; j++) if (!strcmp(tl[i].name, tl[j].name)) { same++; if (j < i) idx++; }
+        if (same > 1 && strlen(tl[i].name) < 34) { char b[8]; snprintf(b, sizeof b, " %d", idx + 1); strcat(tl[i].name, b); }
+    }
+    int changed = n != g_tl_n || (ent >= 0 ? cand[ent] : 0) != g_tl_ent;
+    for (int i = 0; i < n && !changed; i++) changed = tl[i].obj != g_tl[i].obj;
+    memcpy(g_tl, tl, sizeof tl); g_tl_ent = ent >= 0 ? cand[ent] : 0; g_tl_ent_text = ent >= 0 ? ctext[ent] : 0; g_tl_n = n;
+    if (changed) { LOG("target list: Enterprise %08x, %d other ships", g_tl_ent, n); for (int i = 0; i < n; i++) LOG(", %08x %s", tl[i].obj, tl[i].name); LOG("\n"); }
+}
+static void targets_draw(uint32_t *px)
+{
+    static HDC dc; static uint32_t *bits; static HFONT fh, fr;
+    enum { H = 20 + 10 * 17 + 4 };
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = TL_W; bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        fh = menu_font(17, FW_SEMIBOLD, 0); fr = menu_font(15, FW_NORMAL, 0);
+    }
+    int rows = tl_rows(), h = TL_HEAD + rows * TL_ROW + 4; uint32_t cur = targets_current();
+    COLORREF blue = RGB(28, 117, 186), lit = RGB(150, 210, 255);
+    { RECT all = { 0, 0, TL_W, h }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k); }
+    menu_round(dc, 0, 0, TL_W, h, 12, RGB(0, 0, 0), blue);
+    menu_round(dc, 0, 0, TL_W, TL_HEAD, 12, blue, blue);
+    { RECT q = { 0, TL_HEAD - 8, TL_W, TL_HEAD }; HBRUSH b = CreateSolidBrush(blue); FillRect(dc, &q, b); DeleteObject(b); }
+    { RECT t = { 10, 0, TL_W - 8, TL_HEAD }; menu_text(dc, fh, "TARGETS", t, RGB(0, 0, 0), DT_LEFT); }
+    if (!g_tl_n) { RECT t = { 10, TL_HEAD, TL_W - 6, TL_HEAD + TL_ROW }; menu_text(dc, fr, "no other ships", t, RGB(18, 70, 130), DT_LEFT); }
+    for (int i = 0; i < g_tl_n; i++) {
+        int y = TL_HEAD + 2 + i * TL_ROW, sel = g_tl[i].obj == cur, hov = i == g_tl_hover;
+        if (sel) menu_round(dc, 4, y, TL_W - 4, y + TL_ROW - 1, 10, hov ? lit : RGB(110, 180, 240), RGB(0, 0, 0));
+        RECT t = { 12, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fr, g_tl[i].name, t, sel ? RGB(0, 0, 0) : hov ? lit : blue, DT_LEFT | DT_END_ELLIPSIS);
+    }
+    GdiFlush();
+    for (int y = 0; y < h; y++) for (int x = 0; x < TL_W; x++) px[(TL_Y0 + y) * 640 + TL_X0 + x] = bits[y * TL_W + x] & 0xFFFFFF;
+}
 static void menu_open(int on)
 {
     if (on == g_paused) return;
@@ -949,6 +1085,8 @@ static int menu_pointer(int px, int py, uint32_t buttons)
         int in = g_pause_shown && px >= g_pause_btn.left && px < g_pause_btn.right && py >= g_pause_btn.top && py < g_pause_btn.bottom;
         g_pause_hover = in;
         if (in && (buttons & 1) && !(last & 1)) { last = buttons; swallow = 1; menu_open(1); return 1; }
+        int tr = targets_hit(px, py); g_tl_hover = tr >= 0 ? tr : -1;               /* the tactical target list takes its clicks */
+        if (tr > -2 && (buttons & 1) && !(last & 1)) { last = buttons; swallow = 1; targets_select(tr); return 1; }
         if (swallow) { if (!(buttons & 1)) swallow = 0; last = buttons; return 1; }   /* keep the click's release from the game too */
         last = buttons; return 0;
     }
@@ -1035,13 +1173,19 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) g_tactical = 0;
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
+            int over_tl = 0;
+            if (g_tactical && !g_paused && !g_pause_shown && vm->bpp == 8) {
+                static DWORD lastscan; DWORD now = GetTickCount();
+                if (now - lastscan > 1000) { lastscan = now; targets_scan(); }
+                if (g_tl_ent) { targets_draw(px); over_tl = targets_hit(g_ptr_x, g_ptr_y) > -2 || targets_hit(g_ptr_x + 10, g_ptr_y + 15) > -2; }
+            }
             if (g_paused) {
                 if (g_ovl_dirty) menu_render();
                 for (int i = 0; i < 640 * 480; i++) { uint32_t o = g_ovl[i]; px[i] = o == 0xFF00FF ? (px[i] >> 2) & 0x3F3F3F : o; }
             }
             {   int x = g_ptr_x, y = g_ptr_y;                    /* our button or panel covers the game's pointer: draw it on top */
                 int over_btn = g_pause_shown && !g_paused && x + 11 > g_pause_btn.left && x < g_pause_btn.right && y + 16 > g_pause_btn.top && y < g_pause_btn.bottom;
-                if (g_paused || over_btn) pointer_draw(px, x, y); }
+                if (g_paused || over_btn || over_tl) pointer_draw(px, x, y); }
             RECT cr, dr = disp_dest(hw); GetClientRect(hw, &cr);
             if (InterlockedExchange(&g_disp_dirty, 0)) FillRect(dc, &cr, (HBRUSH)GetStockObject(BLACK_BRUSH));
             int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
