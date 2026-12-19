@@ -388,7 +388,7 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   `Garidian Warbird class ship.\n...`, with a literal backslash-n) and at the ship it aims at at +0x548. The Enterprise's +0x548
   is the target the SENSORS panel shows (setting it switches SENSORS at once). The host finds the ships once a second while
   tactical is up (description pointer at a string start, target 0 or another ship), lists the others in a TARGETS panel over
-  the grid's top-left corner and, on a click, writes that ship into the Enterprise's +0x548; the panel takes those clicks,
+  the top-right corner of the 3D view and, on a click, writes that ship into the Enterprise's +0x548; the panel takes those clicks,
   the game gets the rest. Not yet checked: ships that are destroyed or leave (they may stay listed), and fights with
   several ships of one kind (numbered "Garidian Warbird 1", "2"). Test steps `ms:U:` (click the bridge's tactical console until
   tactical is up), `ms:R:` (click the first red marker in the grid), `ms:X:` (log ships, retarget the Enterprise).
@@ -405,10 +405,21 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   - The tactical frame (obj1+0x72980) clears the game's view (0x4a94), draws the stars (0x75356), then starts the 3D frame
     (call 0xacd34 at obj1+0x729d3). The INT3 there keeps the finished frame for display and starts the next one from the game's
     stars, placed by their offset from the middle and repeated every 320 pixels for the wider sides.
-  - The layout: top bar extended; grid, arrows and the bottom strip as they are; the 3D view 534x220 at 319,23 (drawn by the
-    host at full resolution over the scaled picture); the weapons row moved under the view's middle; an Enterprise panel at
-    640,296: shield sections as arcs around a top view of the ship and as bars, and a systems figure. Pointer positions are mapped
-    back to the game's (`wide_map`); clicks on the host's own parts don't reach the game.
+  - The layout: top bar extended, with the game's HAIL (or BRIDGE) and ENGINEERING buttons shrunk side by side at its right
+    end; grid, arrows and the tab panel as they are; the 3D view 534x220 at 319,23 (drawn by the host at full resolution over
+    the scaled picture), the target list over its top right; the weapons row moved under the view's middle; in place of the
+    game's status box, two 185-wide panels: the target (its SENSORS pictures, top and side) and the Enterprise (its DAMAGE
+    pictures, shield bars, SHIELDS and SYSTEMS). Pointer positions are mapped back to the game's (`wide_map`); clicks on the
+    host's own parts don't reach the game.
+  - Panel pictures: obj1+0x81ebb(mode) draws the open tab's panel (0 DAMAGE: the Enterprise, `[0x121380]+0xc`; 1 SENSORS: the
+    target, `+4`). The ship pictures themselves are drawn only by the tab's page when it opens, so the host copies them from
+    the back buffer while DAMAGE or SENSORS is open and keeps one per ship class (ship+0x1c), with the palette they were drawn
+    with (each tab loads its own colours for the upper entries); until a tab has been opened once its panel says so. The shield
+    sections use palette entries 245-255, set every frame from the ship's shields (obj2+0x12134c, the palette copy at
+    0x11f9c7): an INT3 at obj1+0x72b74 (after the tab is drawn) has the game run 0x81ebb for both ships into a scratch screen
+    (back buffer pointer [0x1534c] and the row table obj2+0x60350 swapped, the last-shown ship [0x121348] cleared) and keeps
+    their colours, then puts everything back.
+  - Reads of game memory from the display thread go through ReadProcessMemory (`sread`): a DPMI block can be freed under it.
   - Ship systems: `[obj2+0x996a8]+0x20` is the Enterprise's system list, 0x9c bytes each, name first, +0x30 current power
     (shields: x100 / 1.334 = the MW the status box shows), +0x34 capacity after damage, +0x38 design maximum; the shield sections
     are entries obj2+0x77f1c[0..7] (Dorsal Fore, Ventral Fore, Nacelle Port, Lateral, Nacelle Stb, Engineering, Dorsal Aft,
@@ -418,3 +429,10 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     frame would be lost (not seen yet); the render size is chosen when tactical starts (resize then re-enter).
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
+- **Tactical map zoom (any layout).** The scroll wheel over the grid zooms it, and tactical starts 30% closer than the game's
+  default. The map's scale block at obj2+0x77ae8: range (int, 40000 at the start), grid cells (int, 4-64, a cell is 193/cells
+  pixels), four floats the projection reads; the marker size at 0x77b04 and a line value at 0x77ee4 go with it. The game's
+  arrows zoom by 2 (obj1+0x7a7d2 in, needs cells < 64; 0x7a5df out, needs cells > 4; each also clears the ships' trails). On the
+  tactical frame's INT3 (obj1+0x729d3) the host runs the same routine with its factor (`mov [0x77b00], imm32`) patched to the
+  step it wants (0.84 per notch), returning to the INT3, then sets range, cells, marker size and line value exactly. Test step
+  `ms:Z:n` (n notches, + closer).

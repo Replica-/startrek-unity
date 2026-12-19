@@ -386,6 +386,7 @@ static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, tur
 /* combat: frame cap for tactical (frames per second, 0 = none), ini only. The host holds each new tactical frame (the game
  * redraws banks 0-3 in turn) back to its time slot. No longer needed for ship turning, which turn_scale ties to elapsed time.
  * turn: TURN SPEED in percent; 100 = ships turn per second what they turned per frame at 20 frames a second. */
+static volatile LONG g_zoom_notch; static volatile int g_zoom_init;   /* tactical map: wheel notches (+ closer), default zoom applied */
 static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
 static void opt_load(void)
@@ -561,6 +562,15 @@ enum { WBUF_P = 2048, WBUF_H = 1024, WV_X = 319, WV_Y = 23, WV_W = 534, WV_H = 2
 static uint8_t g_wbuf[WBUF_P * (WBUF_H + 8)], g_wshow[WBUF_P * WBUF_H]; static volatile int g_wide_w, g_wide_h;
 static volatile int g_wide_on, g_wide_patched; static volatile unsigned g_wide_frames; static SRWLOCK g_wide_lock = SRWLOCK_INIT;
 static volatile float g_out_k = 1.0f;                  /* window pixels per picture pixel (display thread) */
+/* The DAMAGE (0: the Enterprise) and SENSORS (1: the target) pictures of the tactical panel, drawn every frame by the game for
+ * both at once (see the hook at obj1+0x72b74): palette indices of the panel area x DOLL_X.., y DOLL_Y.. */
+enum { DOLL_X = 124, DOLL_Y = 312, DOLL_W = 244, DOLL_H = 110 };
+static uint8_t g_doll[2][DOLL_W * DOLL_H], g_scr[640 * 480], g_shcol[2][33]; static volatile int g_doll_ok[2], g_shcol_ok[2]; static SRWLOCK g_doll_lock = SRWLOCK_INIT;
+/* The pictures are drawn by the tab's page (obj1+0x21144) when DAMAGE or SENSORS opens, so they are copied from the screen while
+ * a tab shows them, kept per ship class (ship+0x1c); their shield sections use palette entries 245-255, which the panel sets
+ * from the ship's shields every frame: those colours (g_shcol, 11 x RGB) come from the extra panel calls, for each ship. */
+static struct { int cls; uint8_t pix[DOLL_W * DOLL_H], pal[256][3]; } g_pics[8]; static int g_npics;   /* (a tab loads its own colours) */
+static uint8_t g_dpal[2][256][3];                       /* the palette each shown picture was drawn with */
 static volatile int g_hw_n, g_hw_reset; static volatile uint32_t g_hw_addr[4], g_hw_hits[4];   /* testing: hardware write breakpoints */
 static void watch_angles(void)          /* "ms:A:": move the breakpoints to the angles (+0xc..+0x14) of the busiest matrix's object */
 {
@@ -648,7 +658,8 @@ static void input_mouse(int px, int py, uint32_t buttons)
 }
 static void menu_open(int on); static int menu_pointer(int px, int py, uint32_t buttons);
 /* STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..." drives input without any window messages (headless testing). */
-enum { MAP_GAME, MAP_VIEW, MAP_HOST };                  /* WIDESCREEN layout (below): who draws the pointer at a picture position */
+enum { MAP_GAME, MAP_VIEW, MAP_HOST, MAP_BTN };         /* WIDESCREEN layout (below): who draws the pointer at a picture position
+                                                           (MAP_BTN: the game gets the pointer, the host draws it) */
 static int wide_map(int x, int y, int *gx, int *gy); static volatile int g_cv_x, g_cv_y;
 static void input_script(void)
 {
@@ -727,6 +738,11 @@ static void input_script(void)
             LOG("picture %d,%d -> game %d,%d (%s)\n", a, b, gx, gy, reg == MAP_GAME ? "game" : reg == MAP_VIEW ? "view" : "host");
             if (reg == MAP_HOST) c2 = 0;
             if (!menu_pointer(gx, gy, c2)) input_mouse(gx, gy, c2);
+        }
+        else if (kind == 'Z') { sscanf(sp, "%d%n", &a, &n); InterlockedExchangeAdd(&g_zoom_notch, a); }   /* "ms:Z:n": n wheel notches on the map */
+        else if (kind == 'H') {                     /* "ms:H:hexaddr": hardware write breakpoint 0 on that address (testing) */
+            unsigned ad = 0; sscanf(sp, "%x%n", &ad, &n); g_hw_addr[0] = ad; g_hw_hits[0] = 0; g_hw_n = 1; g_hw_reset = 1;
+            LOG("watching writes to %08x\n", ad);
         }
         else if (kind == 'M') { n = 0; find_matrices(); }
         else if (kind == 'A') { n = 0; watch_angles(); }
@@ -991,7 +1007,8 @@ static void pause_button_draw(uint32_t *px, int hover)
  * top-left corner of the grid and, on a click, makes that ship the Enterprise's target. */
 typedef struct { uint32_t obj, text; char name[40]; } TGT;
 static TGT g_tl[10]; static volatile int g_tl_n; static uint32_t g_tl_ent, g_tl_ent_text; static volatile int g_tl_hover = -1;
-enum { TL_X0 = 6, TL_Y0 = 26, TL_W = 168, TL_HEAD = 20, TL_ROW = 17 };
+/* over the top right corner of the game's view (game x 319-639, y 23-243); with the wide layout shown at TL_CX instead */
+enum { TL_X0 = 639 - 4 - 168, TL_Y0 = 27, TL_W = 168, TL_HEAD = 20, TL_ROW = 17, TL_CX = 853 - 4 - 168 };
 static const char g_ent_prefix[] = "USS Enterprise NCC-1701-D\\n";
 static int tl_readable(uint32_t a, uint32_t len)
 {
@@ -999,53 +1016,60 @@ static int tl_readable(uint32_t a, uint32_t len)
     return mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + len <= (uint32_t)(uintptr_t)mi.BaseAddress + (uint32_t)mi.RegionSize;
 }
 static int tl_rows(void) { return g_tl_n ? g_tl_n : 1; }
+static int tl_h(void) { return TL_HEAD + tl_rows() * TL_ROW + 4; }
 static int targets_hit(int x, int y)        /* -2 outside the list, -1 its header, else the row */
 {
     if (!g_tactical || g_paused || g_pause_shown || !g_tl_ent) return -2;
     if (x < TL_X0 || x >= TL_X0 + TL_W || y < TL_Y0 || y >= TL_Y0 + TL_HEAD + tl_rows() * TL_ROW + 4) return -2;
     int r = (y - TL_Y0 - TL_HEAD) / TL_ROW; return y < TL_Y0 + TL_HEAD || r >= g_tl_n ? -1 : r;
 }
+/* Reads from the game's memory by the display thread: the game may free or move a DPMI block at any moment, so these go
+ * through ReadProcessMemory, which fails instead of faulting. */
+static int sread(uint32_t a, void *dst, uint32_t n)
+{
+    SIZE_T got = 0; return ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)a, dst, n, &got) && got == n;
+}
+static uint32_t sread32(uint32_t a) { uint32_t v = 0; return sread(a, &v, 4) ? v : 0; }
 static uint32_t targets_current(void)
 {
-    if (!g_tl_ent || !tl_readable(g_tl_ent, 0x54c) || *(uint32_t *)(uintptr_t)(g_tl_ent + 0x14) != g_tl_ent_text) return 0;
-    return *(uint32_t *)(uintptr_t)(g_tl_ent + 0x548);
+    if (!g_tl_ent || sread32(g_tl_ent + 0x14) != g_tl_ent_text) return 0;
+    return sread32(g_tl_ent + 0x548);
 }
 static void targets_select(int r)
 {
     if (r < 0 || r >= g_tl_n || !targets_current()) return;
-    if (!tl_readable(g_tl[r].obj, 0x54c) || *(uint32_t *)(uintptr_t)(g_tl[r].obj + 0x14) != g_tl[r].text) return;
+    if (sread32(g_tl[r].obj + 0x14) != g_tl[r].text) return;
     LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), g_tl[r].obj, g_tl[r].name);
-    *(uint32_t *)(uintptr_t)(g_tl_ent + 0x548) = g_tl[r].obj;
+    uint32_t v = g_tl[r].obj; SIZE_T put; WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(g_tl_ent + 0x548), &v, 4, &put);
 }
 static void targets_scan(void)
 {
-    uint32_t cand[48], ctext[48]; int nc = 0, ent = -1; uint32_t rend = 0, rbase = 0;
-    for (uint32_t a = 0x30000000u; a + 0x54c < g_dpmi_next && nc < 48; a += 4) {
-        if (a + 0x54c > rend || a < rbase) {
-            MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi)) break;
-            rbase = (uint32_t)(uintptr_t)mi.BaseAddress; rend = rbase + (uint32_t)mi.RegionSize;
-            if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) { a = rend - 4; continue; }
-            if (a + 0x54c > rend) { a = rend - 4; continue; }
+    uint32_t cand[48], ctext[48], ctg[48]; char cstr[48][48]; int nc = 0, ent = -1;
+    static uint8_t win[0x1000 + 0x550];
+    for (uint32_t pg = 0x30000000u; pg < g_dpmi_next && nc < 48; pg += 0x1000) {
+        uint32_t len = sizeof win;                                  /* the page and what objects starting in it reach */
+        if (!sread(pg, win, len)) { len = 0x1000; if (!sread(pg, win, len)) continue; }
+        for (uint32_t o = 0; o + 0x54c <= len && nc < 48; o += 4) {
+            uint32_t a = pg + o, t = *(uint32_t *)(win + o + 0x14);
+            if (t < 0x30000001u || t >= g_dpmi_next - 64 || (t >= a && t < a + 0x54c)) continue;
+            char sb[49]; if (!sread(t - 1, sb, 48)) continue; sb[48] = 0;
+            const char *s = sb + 1;
+            if (sb[0] != 0 || s[0] < 'A' || s[0] > 'Z') continue;
+            int isent = !strncmp(s, g_ent_prefix, sizeof g_ent_prefix - 1);
+            if (!isent && !strstr(s, "\\n")) continue;
+            if (isent && ent < 0) ent = nc;
+            ctext[nc] = t; ctg[nc] = *(uint32_t *)(win + o + 0x548); memcpy(cstr[nc], s, 47); cstr[nc][47] = 0; cand[nc++] = a;
         }
-        uint32_t t = *(uint32_t *)(uintptr_t)(a + 0x14);
-        if (t < 0x30000001u || t >= g_dpmi_next - 64 || t >= a && t < a + 0x54c) continue;
-        if (!tl_readable(t - 1, 48)) continue;
-        const char *s = (const char *)(uintptr_t)t;
-        if (s[-1] != 0 || s[0] < 'A' || s[0] > 'Z') continue;
-        int isent = !strncmp(s, g_ent_prefix, sizeof g_ent_prefix - 1);
-        if (!isent && !strstr(s, "\\n")) continue;
-        if (isent && ent < 0) ent = nc;
-        ctext[nc] = t; cand[nc++] = a;
     }
     TGT tl[10]; int n = 0;
     if (ent >= 0) for (int i = 0; i < nc && n < 10; i++) {
         if (i == ent) continue;
-        uint32_t tg = *(uint32_t *)(uintptr_t)(cand[i] + 0x548); int ok = tg == 0;
+        uint32_t tg = ctg[i]; int ok = tg == 0;
         for (int j = 0; j < nc && !ok; j++) ok = tg == cand[j];
         if (!ok) continue;
-        if (!strncmp((const char *)(uintptr_t)ctext[i], g_ent_prefix, sizeof g_ent_prefix - 1)) continue;
+        if (!strncmp(cstr[i], g_ent_prefix, sizeof g_ent_prefix - 1)) continue;
         TGT *e = &tl[n++]; e->obj = cand[i]; e->text = ctext[i];
-        const char *s = (const char *)(uintptr_t)ctext[i]; int k = 0;
+        const char *s = cstr[i]; int k = 0;
         while (k < 39 && s[k] && s[k] != '\\' && s[k] != '.' && s[k] != '\n') { e->name[k] = s[k]; k++; }
         e->name[k] = 0; char *c = strstr(e->name, " class ship"); if (c) *c = 0;
     }
@@ -1092,22 +1116,61 @@ static void targets_draw(uint32_t *px)
  *   weapons row (game x 316-639, y 247-295): moved 107 right, under the middle of the view;
  *   x 640-853, y 296-479: the Enterprise panel (shields, systems). ---- */
 static volatile int g_layout;                           /* 0: 640x480, 1: 854 wide with the game in the middle, 2: wide tactical */
+/* the game's HAIL (or BRIDGE) and ENGINEERING buttons (game x 488-611, y 390-423 and 424-457), side by side, smaller, on the
+ * right end of the top bar; the two panels below the view, each PANEL_W wide */
+enum { BTN_GX = 488, BTN_GY = 390, BTN_GW = 124, BTN_GH = 34, BTN_W = 70, BTN_H = 19, BTN_CX = 853 - 2 * 70, BTN_CY = 0, PANEL_W = 185 };
 static int wide_map(int x, int y, int *gx, int *gy)     /* picture position -> game position, and who draws the pointer there */
 {
     int L = g_layout;
     if (L == 0) { *gx = x; *gy = y; return MAP_GAME; }
     if (L == 1) { *gx = x - CV_PILLAR; *gy = y; return x >= CV_PILLAR && x < CV_PILLAR + 640 ? MAP_GAME : MAP_HOST; }
     *gy = y;
+    if (g_tl_ent && g_tactical && x >= TL_CX && x < TL_CX + TL_W && y >= TL_Y0 && y < TL_Y0 + tl_h()) {   /* the target list */
+        *gx = x - TL_CX + TL_X0; return MAP_BTN; }
+    if (y >= BTN_CY && y < BTN_CY + BTN_H && x >= BTN_CX && x < BTN_CX + 2 * BTN_W) {
+        int i = (x - BTN_CX) / BTN_W; *gx = BTN_GX + (x - BTN_CX - i * BTN_W) * BTN_GW / BTN_W; *gy = BTN_GY + i * BTN_GH + (y - BTN_CY) * BTN_GH / BTN_H; return MAP_BTN; }
     if (y < 21) { *gx = x < 600 ? x : x >= 814 ? x - 214 : 605; return MAP_GAME; }
     if (y < 296 && x < 318) { *gx = x; return MAP_GAME; }
     if (y < 247) { int g = 479 + x - (WV_X + WV_W / 2); *gx = g < 319 ? 319 : g > 638 ? 638 : g; return MAP_VIEW; }
     if (y < 296) { if (x >= 423 && x < 747) { *gx = x - 107; return MAP_GAME; } *gx = 479; *gy = 133; return MAP_HOST; }
-    if (x < 640) { *gx = x; return MAP_GAME; }
+    if (x < 484) { *gx = x; return MAP_GAME; }
     *gx = 479; *gy = 133; return MAP_HOST;
 }
-static void ent_panel_draw(uint32_t *cv, int x0, int y0)          /* the Enterprise panel, 214x184 at (x0, y0) of the picture */
+/* Part (sx, sy, sw, sh) of a captured panel picture, scaled (averaged) into dw x dh at (dx, dy) of the picture. */
+static void doll_blit(uint32_t *cv, int dx, int dy, int dw, int dh, int which, int sx, int sy, int sw, int sh)
 {
-    enum { PW = 214, PH = 184 };
+    if (!g_doll_ok[which]) return;
+    AcquireSRWLockShared(&g_doll_lock);
+    for (int y = 0; y < dh; y++) {
+        int y0 = sy + y * sh / dh, y1 = sy + (y + 1) * sh / dh; if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < dw; x++) {
+            int x0 = sx + x * sw / dw, x1 = sx + (x + 1) * sw / dw; if (x1 <= x0) x1 = x0 + 1;
+            unsigned r = 0, g = 0, b = 0, n = 0;
+            for (int yy = y0; yy < y1 && yy < DOLL_H; yy++) for (int xx = x0; xx < x1 && xx < DOLL_W; xx++) {
+                uint8_t ix = g_doll[which][yy * DOLL_W + xx];          /* 245-255: this ship's shield colours */
+                const uint8_t *p = ix >= 245 && g_shcol_ok[which] ? &g_shcol[which][(ix - 245) * 3] : g_dpal[which][ix]; r += p[0]; g += p[1]; b += p[2]; n++; }
+            if (n) cv[(dy + y) * CV_WIDE + dx + x] = ((r * 255 / 63 / n) << 16) | ((g * 255 / 63 / n) << 8) | (b * 255 / 63 / n);
+        }
+    }
+    ReleaseSRWLockShared(&g_doll_lock);
+}
+static void panel_hint(uint32_t *cv, int x0, int y0, int w, int h, const char *t)   /* a line of dim text, centred in the box */
+{
+    static HDC dc; static uint32_t *bits; static HFONT f; static char last[40];
+    enum { HW = PANEL_W, HH = 20 };
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = HW; bi.bmiHeader.biHeight = -HH;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0)); f = menu_font(14, FW_NORMAL, 0);
+    }
+    if (strcmp(last, t)) { RECT r = { 0, 0, HW, HH }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &r, k); DeleteObject(k);
+        menu_text(dc, f, t, r, RGB(18, 90, 170), DT_CENTER); GdiFlush(); snprintf(last, sizeof last, "%s", t); }
+    int ox = x0 + (w - HW) / 2, oy = y0 + (h - HH) / 2;
+    for (int y = 0; y < HH; y++) for (int x = 0; x < HW && x < w; x++) cv[(oy + y) * CV_WIDE + ox + x] = bits[y * HW + x] & 0xFFFFFF;
+}
+static void ent_panel_draw(uint32_t *cv, int x0, int y0)          /* the Enterprise panel, PANEL_W x 184 at (x0, y0) of the picture */
+{
+    enum { PW = PANEL_W, PH = 184 };
     static HDC dc; static uint32_t *bits; static HFONT ft, fs, fb; static DWORD last; static int drawn;
     if (!dc) {
         BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH;
@@ -1119,15 +1182,14 @@ static void ent_panel_draw(uint32_t *cv, int x0, int y0)          /* the Enterpr
         last = GetTickCount(); drawn = 1;
         int cur[8] = {0}, cap[8] = {0}, des[8] = {0}, ok = 0; double sysint = 0; int nsys = 0;
         uint32_t o2 = g_obj[1].base, so = *(uint32_t *)(uintptr_t)(o2 + 0x996a8);
-        if (so >= 0x30000000u && so < g_dpmi_next && tl_readable(so + 0x20, 4)) {
-            uint32_t arr = *(uint32_t *)(uintptr_t)(so + 0x20);
-            if (arr >= 0x30000000u && tl_readable(arr, 35 * 0x9c)) {
-                ok = 1;
-                for (int i = 0; i < 8; i++) { int ix = *(int32_t *)(uintptr_t)(o2 + 0x77f1c + 4 * i); if (ix < 0 || ix > 34) { ok = 0; break; }
-                    uint32_t r = arr + ix * 0x9c; cur[i] = *(int32_t *)(uintptr_t)(r + 0x30); cap[i] = *(int32_t *)(uintptr_t)(r + 0x34); des[i] = *(int32_t *)(uintptr_t)(r + 0x38); }
-                for (int i = 8; i < 32; i++) { uint32_t r = arr + i * 0x9c; int c2 = *(int32_t *)(uintptr_t)(r + 0x34), d2 = *(int32_t *)(uintptr_t)(r + 0x38);
-                    if (d2 > 0) { sysint += c2 > d2 ? 1.0 : (double)c2 / d2; nsys++; } }
-            }
+        static uint8_t sys[35 * 0x9c];                          /* the systems list, copied safely (see sread) */
+        uint32_t arr = so >= 0x30000000u && so < g_dpmi_next ? sread32(so + 0x20) : 0;
+        if (arr >= 0x30000000u && sread(arr, sys, sizeof sys)) {
+            ok = 1;
+            for (int i = 0; i < 8; i++) { int ix = *(int32_t *)(uintptr_t)(o2 + 0x77f1c + 4 * i); if (ix < 0 || ix > 34) { ok = 0; break; }
+                const uint8_t *r = sys + ix * 0x9c; cur[i] = *(const int32_t *)(r + 0x30); cap[i] = *(const int32_t *)(r + 0x34); des[i] = *(const int32_t *)(r + 0x38); }
+            for (int i = 8; i < 32; i++) { const uint8_t *r = sys + i * 0x9c; int c2 = *(const int32_t *)(r + 0x34), d2 = *(const int32_t *)(r + 0x38);
+                if (d2 > 0) { sysint += c2 > d2 ? 1.0 : (double)c2 / d2; nsys++; } }
         }
         COLORREF blue = RGB(28, 117, 186), dim = RGB(18, 70, 130);
         { RECT all = { 0, 0, PW, PH }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k); }
@@ -1138,50 +1200,59 @@ static void ent_panel_draw(uint32_t *cv, int x0, int y0)          /* the Enterpr
         COLORREF col[8]; int pct[8];
         for (int i = 0; i < 8; i++) { pct[i] = cap[i] > 0 ? cur[i] * 100 / cap[i] : 0; if (pct[i] > 100) pct[i] = 100;
             col[i] = !ok || cap[i] <= 0 ? RGB(70, 70, 70) : pct[i] > 66 ? RGB(60, 220, 90) : pct[i] > 33 ? RGB(240, 210, 40) : RGB(240, 60, 40); }
-        /* the ship from above, bow up, and its shield sections around it */
-        int cx = 54, cy = 91;                               /* the middle of the shield ellipse */
-        HPEN sp = CreatePen(PS_SOLID, 1, RGB(150, 190, 220)); HBRUSH sb = CreateSolidBrush(RGB(20, 40, 60));
-        HGDIOBJ op = SelectObject(dc, sp), ob = SelectObject(dc, sb);
-        MoveToEx(dc, cx - 4, cy + 8, NULL); LineTo(dc, cx - 17, cy + 16); MoveToEx(dc, cx + 4, cy + 8, NULL); LineTo(dc, cx + 17, cy + 16);    /* pylons */
-        RoundRect(dc, cx - 22, cy + 4, cx - 15, cy + 42, 6, 6); RoundRect(dc, cx + 15, cy + 4, cx + 22, cy + 42, 6, 6);                       /* nacelles */
-        Ellipse(dc, cx - 6, cy - 8, cx + 6, cy + 36);                                                                                          /* engineering hull */
-        Rectangle(dc, cx - 3, cy - 16, cx + 3, cy - 4);                                                                                        /* neck */
-        Ellipse(dc, cx - 26, cy - 50, cx + 26, cy - 12);                                                                                       /* saucer */
-        SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(sp); DeleteObject(sb);
-        /* arcs: angle from the bow, clockwise, in degrees; r = radius offset (outer ring dorsal, inner ventral) */
-        static const struct { int s, a0, a1, r; } arcs[] = {
-            {0, -38, 38, 6}, {1, -38, 38, 0}, {3, 44, 82, 3}, {3, 278, 316, 3}, {4, 100, 146, 3}, {2, 214, 260, 3}, {6, 154, 206, 6}, {7, 154, 206, 0} };
-        for (unsigned a = 0; a < sizeof arcs / sizeof arcs[0]; a++) {
-            HPEN p = CreatePen(PS_SOLID, 3, col[arcs[a].s]); HGDIOBJ o = SelectObject(dc, p);
-            int rx = 40 + arcs[a].r, ry = 54 + arcs[a].r, ocy = cy;
-            for (int d = arcs[a].a0; d <= arcs[a].a1; d += 4) { double t = d * 3.14159265358979 / 180.0;
-                int X = cx + (int)(sin(t) * rx), Y = ocy - (int)(cos(t) * ry); if (d == arcs[a].a0) MoveToEx(dc, X, Y, NULL); else LineTo(dc, X, Y); }
-            SelectObject(dc, o); DeleteObject(p);
-        }
-        { HPEN p = CreatePen(PS_SOLID, 2, col[5]); HGDIOBJ o = SelectObject(dc, p); HGDIOBJ b = SelectObject(dc, GetStockObject(NULL_BRUSH));   /* engineering */
-          Ellipse(dc, cx - 10, cy - 12, cx + 10, cy + 40); SelectObject(dc, b); SelectObject(dc, o); DeleteObject(p); }
-        /* the sections as bars */
+        /* (the game's DAMAGE picture of the Enterprise goes at 6,25 202x89, drawn every frame below) */
+        /* the sections as bars, two columns */
         static const char *const nm[8] = { "DORSAL FORE", "VENTRAL FORE", "NACELLE PORT", "LATERAL", "NACELLE STB", "ENGINEERING", "DORSAL AFT", "VENTRAL AFT" };
         static const int order[8] = { 0, 1, 3, 2, 4, 5, 6, 7 };
         int tot = 0, totcap = 0;
         for (int j = 0; j < 8; j++) {
-            int i = order[j], y = 30 + j * 15; char b[8];
-            RECT t = { 108, y - 2, 176, y + 12 }; menu_text(dc, fs, nm[i], t, blue, DT_LEFT);
-            RECT bg = { 108, y + 11, 178, y + 13 }; HBRUSH k = CreateSolidBrush(dim); FillRect(dc, &bg, k); DeleteObject(k);
-            RECT fg = { 108, y + 11, 108 + 70 * pct[i] / 100, y + 13 }; HBRUSH k2 = CreateSolidBrush(col[i]); FillRect(dc, &fg, k2); DeleteObject(k2);
+            int i = order[j], X = j & 1 ? 95 : 8, y = 108 + (j / 2) * 12; char b[8];
+            RECT t = { X, y - 2, X + 66, y + 10 }; menu_text(dc, fs, nm[i], t, blue, DT_LEFT);
             snprintf(b, sizeof b, ok && cap[i] > 0 ? "%d%%" : "--", pct[i]);
-            RECT tp = { 176, y - 2, PW - 8, y + 12 }; menu_text(dc, fs, b, tp, col[i], DT_RIGHT);
+            RECT tp = { X + 52, y - 2, X + 82, y + 10 }; menu_text(dc, fs, b, tp, col[i], DT_RIGHT);
+            RECT bg = { X, y + 9, X + 82, y + 11 }; HBRUSH k = CreateSolidBrush(dim); FillRect(dc, &bg, k); DeleteObject(k);
+            RECT fg = { X, y + 9, X + 82 * pct[i] / 100, y + 11 }; HBRUSH k2 = CreateSolidBrush(col[i]); FillRect(dc, &fg, k2); DeleteObject(k2);
             tot += cur[i] > 0 ? cur[i] : 0; totcap += des[i] > 0 ? des[i] : 0;
         }
         char l1[40], l2[40];
         snprintf(l1, sizeof l1, ok && totcap ? "SHIELDS %d%%" : "SHIELDS --", totcap ? tot * 100 / totcap : 0);
         snprintf(l2, sizeof l2, ok && nsys ? "SYSTEMS %d%%" : "SYSTEMS --", nsys ? (int)(sysint * 100.0 / nsys + 0.5) : 0);
-        menu_round(dc, 6, PH - 26, PW - 6, PH - 6, 14, RGB(0, 0, 0), dim);
-        { RECT t = { 14, PH - 26, PW / 2, PH - 6 }; menu_text(dc, fb, l1, t, RGB(150, 210, 255), DT_LEFT); }
-        { RECT t = { PW / 2, PH - 26, PW - 14, PH - 6 }; menu_text(dc, fb, l2, t, RGB(150, 210, 255), DT_RIGHT); }
+        menu_round(dc, 6, PH - 21, PW - 6, PH - 5, 12, RGB(0, 0, 0), dim);
+        { RECT t = { 14, PH - 21, PW / 2, PH - 5 }; menu_text(dc, fb, l1, t, RGB(150, 210, 255), DT_LEFT); }
+        { RECT t = { PW / 2, PH - 21, PW - 14, PH - 5 }; menu_text(dc, fb, l2, t, RGB(150, 210, 255), DT_RIGHT); }
         GdiFlush();
     }
     for (int y = 0; y < PH; y++) memcpy(cv + (y0 + y) * CV_WIDE + x0, bits + y * PW, PW * 4);
+    if (g_doll_ok[0]) doll_blit(cv, x0 + 6, y0 + 26, PW - 12, 78, 0, 0, 0, DOLL_W, 108);
+    else panel_hint(cv, x0, y0 + 26, PW, 78, "OPEN DAMAGE ONCE");
+}
+/* The target panel in place of the game's status panel: the game's SENSORS picture of the target, 156x184 at (x0, y0). */
+static void tgt_panel_draw(uint32_t *cv, int x0, int y0)
+{
+    enum { PW = PANEL_W, PH = 184 };
+    static HDC dc; static uint32_t *bits; static HFONT ft; static char shown[48] = "?";
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        ft = menu_font(15, FW_SEMIBOLD, 0);
+    }
+    char name[48] = "TARGET"; uint32_t cur = targets_current();
+    for (int i = 0; i < g_tl_n; i++) if (g_tl[i].obj == cur) { snprintf(name, sizeof name, "%s", g_tl[i].name); break; }
+    if (!cur) snprintf(name, sizeof name, "NO TARGET");
+    if (strcmp(name, shown)) {
+        COLORREF blue = RGB(28, 117, 186);
+        RECT all = { 0, 0, PW, PH }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k);
+        menu_round(dc, 1, 1, PW - 1, PH - 1, 16, RGB(0, 0, 0), RGB(70, 160, 230));
+        menu_round(dc, 5, 5, PW - 5, 22, 14, blue, blue);
+        { RECT t = { 12, 5, PW - 8, 22 }; menu_text(dc, ft, name, t, RGB(0, 0, 0), DT_LEFT | DT_END_ELLIPSIS); }
+        GdiFlush(); snprintf(shown, sizeof shown, "%s", name);
+    }
+    for (int y = 0; y < PH; y++) memcpy(cv + (y0 + y) * CV_WIDE + x0, bits + y * PW, PW * 4);
+    if (cur && g_doll_ok[1]) {                                  /* the top view above the side view */
+        doll_blit(cv, x0 + (PW - 98) / 2, y0 + 25, 98, 86, 1, 0, 0, 122, 108);
+        doll_blit(cv, x0 + (PW - 98) / 2, y0 + 112, 98, 68, 1, 122, 10, 122, 85);
+    } else if (cur) panel_hint(cv, x0, y0 + 25, PW, 150, "OPEN SENSORS ONCE");
 }
 /* The wide tactical picture from the game's 640x480 picture px (the game's own small view in it is replaced). */
 static void wide_compose(uint32_t *cv, const uint32_t *px)
@@ -1196,8 +1267,16 @@ static void wide_compose(uint32_t *cv, const uint32_t *px)
             else { for (int x = 316; x < 854; x++) d[x] = 0; memcpy(d + 423, s + 316, 324 * 4); }
             continue;
         }
-        memcpy(d, s, 640 * 4);
+        memcpy(d, s, 484 * 4);
     }
+    tgt_panel_draw(cv, 484, 296);
+    for (int i = 0; i < 2; i++)                                 /* the two buttons, scaled down (averaged) onto the top bar */
+        for (int y = 0; y < BTN_H; y++) for (int x = 0; x < BTN_W; x++) {
+            int sy0 = BTN_GY + i * BTN_GH + y * BTN_GH / BTN_H, sy1 = BTN_GY + i * BTN_GH + (y + 1) * BTN_GH / BTN_H;
+            int sx0 = BTN_GX + x * BTN_GW / BTN_W, sx1 = BTN_GX + (x + 1) * BTN_GW / BTN_W; unsigned r = 0, g = 0, b = 0, n = 0;
+            for (int yy = sy0; yy < sy1; yy++) for (int xx = sx0; xx < sx1; xx++) { uint32_t p = px[yy * 640 + xx]; r += p >> 16 & 255; g += p >> 8 & 255; b += p & 255; n++; }
+            if (n) cv[(BTN_CY + y) * CV_WIDE + BTN_CX + i * BTN_W + x] = (r / n) << 16 | (g / n) << 8 | b / n;
+        }
     /* the view, scaled to the picture (the window gets the full-resolution one on top) */
     int W = g_wide_w, H = g_wide_h;
     if (W > 0 && H > 0) {
@@ -1206,7 +1285,9 @@ static void wide_compose(uint32_t *cv, const uint32_t *px)
             for (int x = 0; x < WV_W; x++) { const uint8_t *p = g_pal[s[x * W / WV_W]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
         ReleaseSRWLockShared(&g_wide_lock);
     }
-    ent_panel_draw(cv, 640, 296);
+    if (g_tl_ent)                                               /* the target list (drawn in the game's picture) over the view */
+        for (int y = 0; y < tl_h(); y++) memcpy(cv + (TL_Y0 + y) * CV_WIDE + TL_CX, px + (TL_Y0 + y) * 640 + TL_X0, TL_W * 4);
+    ent_panel_draw(cv, 484 + PANEL_W, 296);
 }
 static void menu_open(int on)
 {
@@ -1278,6 +1359,18 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         key_push((uint8_t)(sc | (up ? 0x80 : 0)));
         return 0;                                                       /* swallow, incl. Alt (no menu activation) */
     }
+    if (m == WM_MOUSEWHEEL) {                                           /* over the tactical map: zoom it (see obj1+0x729d3) */
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &p);
+        RECT dr = disp_dest(h); int dw = dr.right - dr.left, dh = dr.bottom - dr.top, W = g_layout ? CV_WIDE : 640;
+        int cx = (p.x - dr.left) * W / (dw ? dw : 1), cy = (p.y - dr.top) * 480 / (dh ? dh : 1), gx, gy;
+        static int acc;
+        if (g_tactical && !g_paused && !g_pause_shown && cx >= 0 && cx < W && cy >= 0 && cy < 480 &&
+            wide_map(cx, cy, &gx, &gy) == MAP_GAME && gx < 300 && gy >= 20 && gy < 270) {
+            acc += GET_WHEEL_DELTA_WPARAM(w); int n = acc / WHEEL_DELTA; acc -= n * WHEEL_DELTA;
+            if (n) InterlockedExchangeAdd(&g_zoom_notch, n);
+        }
+        return 0;
+    }
     if (m == WM_MOUSEMOVE || (m >= WM_LBUTTONDOWN && m <= WM_RBUTTONUP)) {
         RECT dr = disp_dest(h); int dw = dr.right - dr.left, dh = dr.bottom - dr.top, W = g_layout ? CV_WIDE : 640;
         int cx = ((int)(short)LOWORD(l) - dr.left) * W / (dw ? dw : 1), cy = ((int)(short)HIWORD(l) - dr.top) * 480 / (dh ? dh : 1);
@@ -1335,7 +1428,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             g_pause_shown = vm->bpp == 8 && pause_panel_visible(px);
             {   static int miss; int tv = vm->bpp == 8 && tactical_visible(px);  /* (a few frames' grace: the pointer may cover the label) */
                 int was = g_tactical;
-                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) g_tactical = 0;
+                if (tv) { miss = 0; g_tactical = 1; } else if (++miss > 30) { g_tactical = 0; g_zoom_init = 0; }
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             int over_tl = 0;
@@ -1360,7 +1453,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 int gx, gy, reg = wide_map(g_cv_x, g_cv_y, &gx, &gy);
                 if (L == 2) wide_compose(cv, px);
                 else { memset(cv, 0, sizeof cv); for (int y = 0; y < 480; y++) memcpy(cv + y * CV_WIDE + CV_PILLAR, px + y * 640, 640 * 4); }
-                hostptr = reg == MAP_HOST; vptr = reg == MAP_VIEW && L == 2;
+                hostptr = reg == MAP_HOST || reg == MAP_BTN; vptr = reg == MAP_VIEW && L == 2;
                 if (hostptr) pointer_draw_s(cv, CV_WIDE, 480, g_cv_x, g_cv_y, 1);
                 out = cv; OW = CV_WIDE;
             }
@@ -1384,6 +1477,14 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                     BITMAPINFO bv = bi; bv.bmiHeader.biWidth = W; bv.bmiHeader.biHeight = -H;
                     SetStretchBltMode(dc, g_opt.smooth && (vx1 - vx0 != W) ? HALFTONE : COLORONCOLOR); SetBrushOrgEx(dc, 0, 0, NULL);
                     StretchDIBits(dc, vx0, vy0, vx1 - vx0, vy1 - vy0, 0, 0, W, H, vb, &bv, DIB_RGB_COLORS, SRCCOPY);
+                }
+                if (g_tl_ent) {                                   /* the target list over the view's top right corner, on top */
+                    enum { LH = TL_HEAD + 10 * TL_ROW + 4 }; static uint32_t lb[TL_W * LH]; int lh = tl_h();
+                    for (int y = 0; y < lh; y++) memcpy(lb + y * TL_W, out + (TL_Y0 + y) * OW + TL_CX, TL_W * 4);
+                    int lx0 = dr.left + TL_CX * dw / OW, ly0 = dr.top + TL_Y0 * dh / 480, lx1 = dr.left + (TL_CX + TL_W) * dw / OW, ly1 = dr.top + (TL_Y0 + lh) * dh / 480;
+                    BITMAPINFO bl = bi; bl.bmiHeader.biWidth = TL_W; bl.bmiHeader.biHeight = -lh;
+                    SetStretchBltMode(dc, sharp ? COLORONCOLOR : HALFTONE); SetBrushOrgEx(dc, 0, 0, NULL);
+                    StretchDIBits(dc, lx0, ly0, lx1 - lx0, ly1 - ly0, 0, 0, TL_W, lh, lb, &bl, DIB_RGB_COLORS, SRCCOPY);
                 }
             }
             g_frames_shown++;
@@ -2312,6 +2413,61 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip + 5; c->Eip = tgt;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x72b74 && g_wide_patched) {
+        /* The tactical frame has drawn the open tab of the panel (obj1+0x81ebb(mode): 0 DAMAGE, the Enterprise; 1 SENSORS, the
+         * target). With the wide layout the host has the game draw both again, into a scratch screen (the back buffer pointer
+         * [obj2+0x1534c] swapped), and keeps their pictures; the INT3 is reached again after each, then the replaced call runs. */
+        /* Drawing goes through the back buffer pointer and a table of row addresses (obj2+0x60350, 480 rows), both swapped;
+         * the panel redraws a ship's pictures only when [obj2+0x121348] (the ship last shown) changes: cleared for each call. */
+        /* Drawing goes through the back buffer pointer and a table of row addresses (obj2+0x60350, 480 rows), both swapped;
+         * what the panel changes for the open tab (the ship last shown [0x121348], its shield colours at 0x12134c and in the
+         * game's palette copy 0x11f9c7, the palette itself) is put back afterwards. */
+        static int st; static uint32_t saved, savedrows[480], savedship; static uint8_t savedcol[33], savedgp[33], savedpal[11][3];
+        uint32_t o2 = g_obj[1].base, *bbp = (uint32_t *)(uintptr_t)(o2 + 0x1534c), pan = *(uint32_t *)(uintptr_t)(o2 + 0x121380);
+        uint32_t *rows = (uint32_t *)(uintptr_t)(o2 + 0x60350), *shown = (uint32_t *)(uintptr_t)(o2 + 0x121348);
+        uint8_t *col = (uint8_t *)(uintptr_t)(o2 + 0x12134c), *gpal = (uint8_t *)(uintptr_t)(o2 + 0x11f9c7);
+        uint32_t ret = c->Eip;
+        int active = g_opt.wide && g_wide_on && g_tactical && pan >= 0x30000000u && pan < g_dpmi_next;
+        if (st) {                                                       /* back from panel(st - 1): its shield colours */
+            c->Esp += 4;
+            AcquireSRWLockExclusive(&g_doll_lock); memcpy(g_shcol[st - 1], col, 33); g_shcol_ok[st - 1] = 1; ReleaseSRWLockExclusive(&g_doll_lock);
+        } else if (active) {                                            /* the open tab's picture, kept per ship class */
+            int tab = *(int32_t *)(uintptr_t)(o2 + 0x120e18), m = tab == 2 ? 0 : tab == 5 ? 1 : -1;
+            uint32_t ship = m >= 0 ? *(uint32_t *)(uintptr_t)(pan + (m ? 4 : 0xc)) : 0;
+            AcquireSRWLockExclusive(&g_doll_lock);
+            if (ship && *bbp) {
+                int cls = *(int32_t *)(uintptr_t)(ship + 0x1c), k = 0;
+                while (k < g_npics && g_pics[k].cls != cls) k++;
+                if (k == g_npics) { if (g_npics < 8) g_npics++; else k = 7; g_pics[k].cls = cls; LOG("panel picture kept for ship class %d\n", cls); }
+                const uint8_t *bb = (const uint8_t *)(uintptr_t)*bbp;
+                for (int y = 0; y < DOLL_H; y++) memcpy(g_pics[k].pix + y * DOLL_W, bb + (DOLL_Y + y) * 640 + DOLL_X, DOLL_W);
+                memcpy(g_pics[k].pal, g_pal, sizeof g_pal);
+            }
+            for (int w = 0; w < 2; w++) {                               /* which kept picture each panel shows */
+                uint32_t s = *(uint32_t *)(uintptr_t)(pan + (w ? 4 : 0xc)); int k = -1;
+                if (s) { int cls = *(int32_t *)(uintptr_t)(s + 0x1c); for (int i = 0; i < g_npics; i++) if (g_pics[i].cls == cls) k = i; }
+                if (k >= 0) { memcpy(g_doll[w], g_pics[k].pix, sizeof g_doll[w]); memcpy(g_dpal[w], g_pics[k].pal, sizeof g_dpal[w]); }
+                g_doll_ok[w] = k >= 0;
+            }
+            ReleaseSRWLockExclusive(&g_doll_lock);
+        }
+        int next = -1;
+        if (active) for (int m = st; m < 2 && next < 0; m++) if (*(uint32_t *)(uintptr_t)(pan + (m ? 4 : 0xc))) next = m;
+        if (next >= 0) {
+            if (!st) { saved = *bbp; memcpy(savedrows, rows, sizeof savedrows); savedship = *shown; memcpy(savedcol, col, 33); memcpy(savedgp, gpal, 33);
+                       memcpy(savedpal, g_pal[245], sizeof savedpal);
+                       for (int y = 0; y < 480; y++) rows[y] = (uint32_t)(uintptr_t)g_scr + y * 640; }
+            *bbp = (uint32_t)(uintptr_t)g_scr; *shown = 0;
+            c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = next; c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = ret;
+            c->Eip = g_obj[0].base + 0x81ebb; st = next + 1;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (st) { *bbp = saved; memcpy(rows, savedrows, sizeof savedrows); *shown = savedship; memcpy(col, savedcol, 33); memcpy(gpal, savedgp, 33);
+                  memcpy(g_pal[245], savedpal, sizeof savedpal); st = 0; }
+        uint32_t tgt = ret + 5 + *(int32_t *)(uintptr_t)(ret + 1);       /* the call it replaced */
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = ret + 5; c->Eip = tgt;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0xa99b4 && g_wide_patched) {
         /* obj1+0xa99b4(fov): focal length = half the view's width / tan(fov/2), fov in 1/16384 turns (0xaab = 60 degrees). A
          * wider view keeps the original scale (the 320x220 view's focal length, times its height ratio) by a wider angle. */
@@ -2326,6 +2482,38 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x729d3 && g_wide_patched) {
+        /* Scroll-wheel zoom of the tactical map, and a default 30% closer than the game's. The map's scale block at obj2+0x77ae8:
+         * range (int), grid cells (int, 4-64: a cell is 193/cells pixels), four floats the projection uses; the marker size at
+         * 0x77b04 and a line value at 0x77ee4 go with it. The game's arrows zoom by 2 (obj1+0x7a7d2 in, 0x7a5df out; each also
+         * clears the ships' trails); the host runs the same routine with its factor (mov [0x77b00], imm32) patched to the step it
+         * wants, the INT3 here being reached again on return, then sets the integer values exactly. */
+        {
+            static int zs; static float zf, zline0; static int32_t zr; static double zk; static uint8_t zsave[4]; static uint32_t zimm, zreg[3];
+            uint32_t o2 = g_obj[1].base; int32_t *range = (int32_t *)(uintptr_t)(o2 + 0x77ae8), *cells = range + 1, *mark = (int32_t *)(uintptr_t)(o2 + 0x77b04);
+            float *line = (float *)(uintptr_t)(o2 + 0x77ee4);
+            if (zs) {                                                   /* back from the zoom routine */
+                memcpy((void *)(uintptr_t)zimm, zsave, 4); c->Eax = zreg[0]; c->Ecx = zreg[1]; c->Edx = zreg[2];
+                int cl = (int)lround(zk / zr); cl = cl < 4 ? 4 : cl > 64 ? 64 : cl;
+                *range = zr; *cells = cl; *mark = (int)lround(log2(cl)) - 1; if (*mark < 1) *mark = 1;
+                *line = zline0 + 0.75f * log2f(zf);
+                zs = 0;
+            } else if (g_tactical && *range > 0 && *cells >= 4 && *cells <= 64) {
+                double want = 1.0;
+                if (!g_zoom_init) { g_zoom_init = 1; zk = (double)*range * *cells; want = 1.0 / 1.3; LOG("tactical map: range %d, %d cells; zooming 30%% closer\n", *range, *cells); }
+                LONG n = InterlockedExchange(&g_zoom_notch, 0); if (n) want *= pow(0.84, n);
+                if (zk <= 0) zk = (double)*range * *cells;
+                double R = *range * want; if (R < zk / 64) R = zk / 64; if (R > zk / 4) R = zk / 4;
+                double f = R / *range;
+                uint32_t fn = g_obj[0].base + (f < 1 ? 0x7a7d2 : 0x7a5df); zimm = g_obj[0].base + (f < 1 ? 0x7a82c : 0x7a639);
+                uint32_t expect = f < 1 ? 0x3f000000u : 0x40000000u;     /* the game's own factor: 0.5 in, 2 out */
+                if (fabs(f - 1) > 1e-3 && (f < 1 ? *cells < 64 : *cells > 4) && *(uint32_t *)(uintptr_t)zimm == expect) {
+                    float ff = (float)f; memcpy(zsave, (void *)(uintptr_t)zimm, 4); memcpy((void *)(uintptr_t)zimm, &ff, 4);
+                    zr = (int32_t)lround(R); zf = ff; zline0 = *line; zs = 1; zreg[0] = c->Eax; zreg[1] = c->Ecx; zreg[2] = c->Edx;
+                    c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Eip; c->Eip = fn;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
         if (g_wide_on) {    /* a new tactical frame: keep the finished one for display, then start this one from the game's stars */
             int W = g_wide_w, H = g_wide_h;
             AcquireSRWLockExclusive(&g_wide_lock);
@@ -2580,7 +2768,8 @@ int main(int argc, char **argv)
          * frame and starts the next one from those stars). */
         static const uint8_t vwant[] = { 0x53, 0x56, 0x83, 0xEC, 0x24 };
         uint8_t *tp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x8a731), *fp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x729d3), *vp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0xa99b4);
-        if (tp[0] == 0xE8 && fp[0] == 0xE8 && !memcmp(vp, vwant, sizeof vwant)) { tp[0] = fp[0] = vp[0] = 0xCC; g_wide_patched = 1; LOG("widescreen: tactical view hooks installed (%s)\n", g_opt.wide ? "on" : "off"); }
+        uint8_t *pp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x72b74);   /* after the panel tab is drawn: call obj1+0x8268d */
+        if (tp[0] == 0xE8 && fp[0] == 0xE8 && pp[0] == 0xE8 && !memcmp(vp, vwant, sizeof vwant)) { tp[0] = fp[0] = vp[0] = pp[0] = 0xCC; g_wide_patched = 1; LOG("widescreen: tactical view hooks installed (%s)\n", g_opt.wide ? "on" : "off"); }
         else LOG("warning: unexpected bytes at the 3D view setup; no wide tactical view\n");
     }
     g_code_snap = malloc(g_obj[0].vsize);
