@@ -249,6 +249,8 @@ static int dos21(CONTEXT *c)
     case 0x42: { HANDLE h = get_handle(c->Ebx & 0xFFFF); LONG hi = (LONG)(c->Ecx & 0xFFFF);
         if (!h) { CF_SET(c); SET_AX(c, 6); return 1; }
         DWORD lo = SetFilePointer(h, (LONG)(((c->Ecx & 0xFFFF) << 16) | (c->Edx & 0xFFFF)), NULL, c->Eax & 3); (void)hi;
+        {   static int sl = -1; if (sl < 0) sl = getenv("STTNG_HOST_SEEKLOG") != NULL;     /* testing: which archive entries are read */
+            if (sl && (c->Eax & 3) == 0) LOG("seek: handle %u to %lu, tick %lu\n", (unsigned)(c->Ebx & 0xFFFF), (unsigned long)lo, (unsigned long)GetTickCount()); }
         c->Edx = lo >> 16; SET_AX(c, lo & 0xFFFF); CF_CLEAR(c); return 1; }
     case 0x1A: g_dta = (uint8_t *)(uintptr_t)c->Edx; return 1;           /* set disk transfer area */
     case 0x2F: c->Ebx = (uint32_t)(uintptr_t)g_dta; return 1;            /* get DTA (ES:EBX) */
@@ -393,12 +395,14 @@ static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, tur
 static int g_ncount; static uint32_t g_count_at[16]; static uint8_t g_count_op[16]; static int32_t g_count_rel[16]; static volatile unsigned long g_count_n[16];   /* testing */
 static int g_worf_patched;
 static int g_nsl; static uint32_t g_sl_at[9];   /* testing: STTNG_HOST_SNDLIST */
-static int g_sndwalk_patched;                   /* the sound update's list walk checks its next node (obj1+0x1358b) */
+static int g_sndwalk_patched;                   /* the sound update's list walk checks its node (stub called at obj1+0x1358b) */
+static volatile uint32_t *g_sndwalk_cut;        /* passes the stub ended at a freed node */
 static int sndlist_readable(uint32_t a)         /* a list node: game heap (obj2 or the DPMI blocks) */
 {
     return (a >= g_obj[1].base && a + 12 <= g_obj[1].base + g_obj[1].vsize) || (a >= 0x30000000u && a + 12 <= g_dpmi_next);
 }
 static volatile LONG g_zoom_notch; static volatile int g_zoom_init;   /* tactical map: wheel notches (+ closer), default zoom applied */
+static volatile int g_layout;                           /* 0: 640x480, 1: 854 wide with the game in the middle, 2: wide tactical */
 static volatile int g_tactical;   /* aspect: 0 stretch, 1 keep 4:3, 2 whole multiples */
 static char g_ini[MAX_PATH];
 static void opt_load(void)
@@ -660,8 +664,10 @@ static void disp_pal_write(unsigned port, uint32_t v)
     if (++g_pal_sub == 3) { g_pal_sub = 0; g_pal_idx++; }
 }
 /* Mouse state change in screen pixels (0..639, 0..479) and button bits (1 left, 2 right). */
+static volatile DWORD g_game_click;          /* when the left button last went down for the game (not the host's parts) */
 static void input_mouse(int px, int py, uint32_t buttons)
 {
+    { static uint32_t lb; if ((buttons & 1) && !(lb & 1)) g_game_click = GetTickCount(); lb = buttons; }
     if (px < 0) px = 0;
     if (px > 639) px = 639;
     if (py < 0) py = 0;
@@ -677,6 +683,7 @@ static void input_mouse(int px, int py, uint32_t buttons)
     g_mb = buttons; g_mpend |= ev;
 }
 static void menu_open(int on); static int menu_pointer(int px, int py, uint32_t buttons);
+static int tactic_click(int x, int y, uint32_t buttons);   /* the TACTICS button (wide tactical layout) */
 /* STTNG_HOST_SCRIPT="ms:k:scancode:1|0;ms:m:x:y:buttons;..." drives input without any window messages (headless testing). */
 enum { MAP_GAME, MAP_VIEW, MAP_HOST, MAP_BTN };         /* WIDESCREEN layout (below): who draws the pointer at a picture position
                                                            (MAP_BTN: the game gets the pointer, the host draws it) */
@@ -772,6 +779,7 @@ static void input_script(void)
         else if (kind == 'W') {                     /* "ms:W:x:y:b": pointer at x,y of the picture (854 wide with WIDESCREEN), as from the window */
             sscanf(sp, "%d:%d:%d%n", &a, &b, &c2, &n); int gx, gy, reg = wide_map(a, b, &gx, &gy); g_cv_x = a; g_cv_y = b;
             LOG("picture %d,%d -> game %d,%d (%s)\n", a, b, gx, gy, reg == MAP_GAME ? "game" : reg == MAP_VIEW ? "view" : "host");
+            if (tactic_click(a, b, c2)) c2 = 0, reg = MAP_HOST;          /* the TACTICS button took it */
             if (reg == MAP_HOST) c2 = 0;
             if (!menu_pointer(gx, gy, c2)) input_mouse(gx, gy, c2);
         }
@@ -1041,6 +1049,20 @@ static void pointer_draw_s(uint32_t *buf, int w, int h, int x0, int y0, int k)  
     }
 }
 static volatile int g_cv_x = 427, g_cv_y = 240;         /* pointer position in the picture (854 or 640 wide) */
+/* The pointer straight onto the window, after everything else: picture pixel (x0 + ax, y0 + ay) covers the window rectangle
+ * the picture's own scaling gives it (dr: where the OW x 480 picture is shown), so it lies exactly over the game's pointer
+ * where the game draws one. */
+static void pointer_draw_dc(HDC dc, RECT dr, int OW, int x0, int y0)
+{
+    static HBRUSH wb, kb; if (!wb) { wb = CreateSolidBrush(RGB(255, 255, 255)); kb = CreateSolidBrush(RGB(0, 0, 0)); }
+    int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
+    for (int ay = 0; ay < 16; ay++) for (int ax = 0; g_arrow[ay][ax]; ax++) {
+        char c = g_arrow[ay][ax]; int X = x0 + ax, Y = y0 + ay;
+        if (c == '.' || X < 0 || X >= OW || Y < 0 || Y >= 480) continue;
+        RECT r = { dr.left + X * dw / OW, dr.top + Y * dh / 480, dr.left + (X + 1) * dw / OW, dr.top + (Y + 1) * dh / 480 };
+        FillRect(dc, &r, c == 'o' ? wb : kb);
+    }
+}
 static void pointer_draw(uint32_t *px, int x0, int y0)
 {
     for (int y = 0; y < 16; y++) for (int x = 0; g_arrow[y][x]; x++) {
@@ -1163,14 +1185,14 @@ static int tl_readable(uint32_t a, uint32_t len)
     MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi)) return 0;
     return mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + len <= (uint32_t)(uintptr_t)mi.BaseAddress + (uint32_t)mi.RegionSize;
 }
-static int tl_rows(void) { return g_tl_n ? g_tl_n : 1; }
+static int tl_rows(void) { return g_tl_n + 1; }          /* row 0: NO TARGET, then the ships */
 static char g_worf_msg[48];                             /* what Worf is doing, for the target list (see worf_think) */
 static int tl_h(void) { return TL_HEAD + tl_rows() * TL_ROW + 4; }
-static int targets_hit(int x, int y)        /* -2 outside the list, -1 its header, else the row */
+static int targets_hit(int x, int y)        /* -2 outside the list, -1 its header, else the row (0 NO TARGET, k ship k-1) */
 {
     if (!g_tactical || g_paused || g_pause_shown || !g_tl_ent) return -2;
     if (x < TL_X0 || x >= TL_X0 + TL_W || y < TL_Y0 || y >= TL_Y0 + tl_h()) return -2;
-    int r = (y - TL_Y0 - TL_HEAD) / TL_ROW; return y < TL_Y0 + TL_HEAD || r >= g_tl_n ? -1 : r;
+    int r = (y - TL_Y0 - TL_HEAD) / TL_ROW; return y < TL_Y0 + TL_HEAD || r >= tl_rows() ? -1 : r;
 }
 /* ---- Worf's tactics (with DELEGATE on; [game] worf_tactics). The game runs Worf's AI (obj1+0x67324) for the Enterprise
  * from the ship update (call at obj1+0x84d71); on its own it fires torpedoes when the target is in an arc, phasers rarely
@@ -1185,9 +1207,12 @@ static int targets_hit(int x, int y)        /* -2 outside the list, -1 its heade
  *     our shields are low or a fore section is nearly gone: run from the target (the aft towards it, its tube firing)
  *     until the shields are back over 60%.
  * Positions are ship+0x12c..+0x134; a ship's systems: ship+0x564 -> records at +0x20 (0x9c each), count at +0x24. */
-static volatile uint32_t g_capt_tgt;                    /* the captain's target (from the list), 0 = Worf chooses */
+static volatile uint32_t g_capt_tgt;                    /* the captain's target (from the list), 0 = none: Worf stands by */
+static uint32_t g_seen_tgt; static int g_seen_ok;       /* the Enterprise's target as last seen with DELEGATE on */
 static uint32_t g_hostile[16]; static volatile int g_nhostile;
 static uint32_t g_worf_tgt;                             /* the target Worf fights, 0 = none */
+static volatile int g_worf_on, g_worf_mode;             /* DELEGATE on; his tactic: 0 standing by, 1 attack, 2 evade */
+static volatile int g_tactic_force;                     /* the captain's order (TACTICS button): 0 Worf decides, 1 attack, 2 evade */
 static int gp_ok(uint32_t a) { return a >= 0x30000000u && a < g_dpmi_next; }
 typedef struct { int tot, cur, des, nsec, weap, wcap, sec[8]; char secn[8][24]; } SHIPST;   /* weap: charge, wcap: capacity left */
 static int ship_stat(uint32_t s, SHIPST *st)
@@ -1229,6 +1254,9 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     /* the ships: who is attacking us */
     int cnt = *(int32_t *)(uintptr_t)pan; if (cnt < 0 || cnt > 16) cnt = 0;
     uint32_t hs[16]; int nh = 0; static uint32_t hostile_seen[16]; static int nseen;
+    int naim = 0;                                               /* armed ships aiming at us: a hit is blamed only on a lone one */
+    for (int i = 0; i < cnt; i++) { uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i);
+        if (gp_ok(s) && s != ent && !*(int32_t *)(uintptr_t)(s + 0x24) && *(uint32_t *)(uintptr_t)(s + 0x548) == ent) naim++; }
     for (int i = 0; i < cnt; i++) {
         uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i);
         if (!gp_ok(s) || s == ent || *(int32_t *)(uintptr_t)(s + 0x24)) continue;
@@ -1239,32 +1267,46 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         float vel[3] = {0};
         if (k >= 0) for (int a = 0; a < 3; a++) vel[a] = p[a] - trk[k].pos[a];
         int was = 0; for (int j = 0; j < nseen; j++) was |= hostile_seen[j] == s;
-        /* attacking: armed, aiming at us, and firing (or our shields dropping); a disarmed ship drops out */
-        if (st.wcap > 0 && (was || (*(uint32_t *)(uintptr_t)(s + 0x548) == ent && (fired || hit)))) hs[nh++] = s;
+        /* attacking: armed, aiming at us, and firing (or our shields dropping with no other ship aiming at us); a disarmed
+         * ship drops out */
+        if (st.wcap > 0 && (was || (*(uint32_t *)(uintptr_t)(s + 0x548) == ent && (fired || (hit && naim == 1))))) hs[nh++] = s;
         if (k < 0 && ntrk < 16) k = ntrk++;
         if (k >= 0) { trk[k].obj = s; trk[k].weap = st.weap; if (vel[0] || vel[1] || vel[2]) memcpy(trk[k].vel, vel, sizeof vel); memcpy(trk[k].pos, p, 12); }
     }
     memcpy(hostile_seen, hs, nh * 4); nseen = nh;               /* (a ship that left or was destroyed drops out) */
     memcpy(g_hostile, hs, nh * 4); g_nhostile = nh;
-    if (!deleg) { g_worf_tgt = 0; g_worf_msg[0] = 0; mode = 0; return 0; }
-    /* the target: the captain's, else the nearest attacker */
+    g_worf_on = deleg;
+    if (!deleg) { g_worf_tgt = 0; g_worf_msg[0] = 0; mode = 0; g_seen_ok = 0; g_worf_mode = 0; return 0; }
+    /* the target: only the one the captain picks in the list (Worf never picks one himself); destroyed: back to none */
     uint32_t T = 0, capt = g_capt_tgt; const float *E = (const float *)(uintptr_t)(ent + 0x12c);
+    /* The Enterprise's target (+0x548, what the list highlights) is kept at the captain's: the game picks one by itself when
+     * a fight starts, and that must not send Worf in. A change just after a click in the game's own screen is the captain's. */
+    {   uint32_t cur = *(uint32_t *)(uintptr_t)(ent + 0x548);
+        if (cur != capt) {
+            int live = 0; for (int i = 0; i < cnt; i++) { uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i); if (s == cur && s != ent && !*(int32_t *)(uintptr_t)(s + 0x24)) live = 1; }
+            if (live && g_seen_ok && cur != g_seen_tgt && GetTickCount() - g_game_click < 1500) { g_capt_tgt = capt = cur; LOG("worf: the captain picked %08x in the game's screen\n", cur); }
+            else *(uint32_t *)(uintptr_t)(ent + 0x548) = capt;
+        }
+        g_seen_tgt = *(uint32_t *)(uintptr_t)(ent + 0x548); g_seen_ok = 1; }
     if (capt) { int alive = 0; for (int i = 0; i < cnt; i++) { uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i); if (s == capt && !*(int32_t *)(uintptr_t)(s + 0x24)) alive = 1; }
-                if (alive) T = capt; else g_capt_tgt = capt = 0; }
-    if (!T) { float best = 1e30f;
-        for (int i = 0; i < nh; i++) { const float *p = (const float *)(uintptr_t)(hs[i] + 0x12c); float dx = p[0] - E[0], dy = p[1] - E[1], dz = p[2] - E[2], d = dx * dx + dy * dy + dz * dz;
-            if (d < best) { best = d; T = hs[i]; } } }
+                if (alive) T = capt; else { g_capt_tgt = capt = 0; *(uint32_t *)(uintptr_t)(ent + 0x548) = 0; LOG("worf: the target is gone; standing by\n"); } }
     g_worf_tgt = T;
-    if (!T) { mode = 0; snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: STANDING BY"); return 0; }
+    if (!T) { mode = 0; g_worf_mode = 0; snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: STANDING BY"); return 0; }
     *(uint32_t *)(uintptr_t)(ent + 0x548) = T;
     SHIPST them; ship_stat(T, &them);
     const float *P = (const float *)(uintptr_t)(T + 0x12c);
     float to[3] = { P[0] - E[0], P[1] - E[1], P[2] - E[2] }; float d = sqrtf(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
     /* our weakest section, and whether it is a fore one */
     int weak = 100, weakfore = 100; for (int i = 0; i < me.nsec; i++) { if (me.sec[i] < weak) weak = me.sec[i]; if (strstr(me.secn[i], "fore") && me.sec[i] < weakfore) weakfore = me.sec[i]; }
-    if (mode == 2 ? me.tot < 60 : (me.tot < 30 || weakfore < 15)) mode = 2; else mode = 1;
+    /* EVADE when the shields are under 30%, until they are back over 60%. (A nearly gone fore section used to start it too:
+     * with the rest fine the way out came at once and he flipped between ATTACK and EVADE every half second, and waiting
+     * for that section instead kept him running all fight, as a section does not recover.) */
+    if (mode == 2 ? me.tot < 60 : me.tot < 30) mode = 2; else mode = 1;
+    if (g_tactic_force) mode = g_tactic_force;                 /* the captain's order */
+    g_worf_mode = mode;
+    (void)weakfore;
     float *dst = (float *)(uintptr_t)(ent + 0x1b8); float *spd = (float *)(uintptr_t)(ent + 0x190);
-    const char *who = capt ? " (CAPTAIN)" : "";
+    const char *who = g_tactic_force ? " (ORDERED)" : "";
     uint32_t fn = 0;
     if (mode == 2) {                                            /* EVADE: away from the target */
         float aw[3] = { -to[0], -to[1], -to[2] }; v_norm(aw);
@@ -1309,13 +1351,14 @@ static uint32_t targets_current(void)
     if (!g_tl_ent || sread32(g_tl_ent + 0x14) != g_tl_ent_text) return 0;
     return sread32(g_tl_ent + 0x548);
 }
-static void targets_select(int r)
+static void targets_select(int r)         /* row r of the list: 0 NO TARGET, k ship k-1; the captain's target, Worf fights it */
 {
-    if (r < 0 || r >= g_tl_n || !targets_current()) return;
-    if (sread32(g_tl[r].obj + 0x14) != g_tl[r].text || g_tl[r].dead) return;
-    LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), g_tl[r].obj, g_tl[r].name);
-    g_capt_tgt = g_capt_tgt == g_tl[r].obj ? 0 : g_tl[r].obj;           /* the captain's choice overrides Worf; again: back to him */
-    uint32_t v = g_tl[r].obj; SIZE_T put; WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(g_tl_ent + 0x548), &v, 4, &put);
+    if (r < 0 || r > g_tl_n || !g_tl_ent || sread32(g_tl_ent + 0x14) != g_tl_ent_text) return;
+    uint32_t v = 0;
+    if (r > 0) { const TGT *t = &g_tl[r - 1]; if (sread32(t->obj + 0x14) != t->text || t->dead) return; v = t->obj; }
+    LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), v, r ? g_tl[r - 1].name : "NO TARGET");
+    g_capt_tgt = v;
+    SIZE_T put; WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(g_tl_ent + 0x548), &v, 4, &put);
 }
 static void targets_scan(void)
 {
@@ -1376,12 +1419,13 @@ static void targets_draw(uint32_t *px)
     menu_round(dc, 0, 0, TL_W, TL_HEAD, 12, blue, blue);
     { RECT q = { 0, TL_HEAD - 8, TL_W, TL_HEAD }; HBRUSH b = CreateSolidBrush(blue); FillRect(dc, &q, b); DeleteObject(b); }
     { RECT t = { 10, 0, TL_W - 8, TL_HEAD }; menu_text(dc, fh, "TARGETS", t, RGB(0, 0, 0), DT_LEFT); }
-    if (!g_tl_n) { RECT t = { 10, TL_HEAD, TL_W - 6, TL_HEAD + TL_ROW }; menu_text(dc, fr, "no other ships", t, RGB(18, 70, 130), DT_LEFT); }
+    {   int y = TL_HEAD + 2, sel = !cur, hov = g_tl_hover == 0;              /* row 0: NO TARGET */
+        if (sel) menu_round(dc, 4, y, TL_W - 4, y + TL_ROW - 1, 10, hov ? lit : RGB(110, 180, 240), RGB(0, 0, 0));
+        RECT t = { 12, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fr, "NO TARGET", t, sel ? RGB(0, 0, 0) : hov ? lit : blue, DT_LEFT); }
     for (int i = 0; i < g_tl_n; i++) {
-        int y = TL_HEAD + 2 + i * TL_ROW, sel = g_tl[i].obj == cur, hov = i == g_tl_hover;
+        int y = TL_HEAD + 2 + (i + 1) * TL_ROW, sel = g_tl[i].obj == cur, hov = i + 1 == g_tl_hover;
         if (sel && !g_tl[i].dead) menu_round(dc, 4, y, TL_W - 4, y + TL_ROW - 1, 10, hov ? lit : RGB(110, 180, 240), RGB(0, 0, 0));
         int hos = 0; for (int k = 0; k < g_nhostile; k++) hos |= g_hostile[k] == g_tl[i].obj;      /* attacking us: red */
-        int capt = g_capt_tgt && g_capt_tgt == g_tl[i].obj;
         if (g_tl[i].dead) {                                     /* destroyed: grey, tagged, not pickable */
             RECT t = { 12, y - 1, TL_W - 70, y + TL_ROW }, d = { TL_W - 72, y, TL_W - 8, y + TL_ROW };
             menu_text(dc, fr, g_tl[i].name, t, RGB(90, 90, 90), DT_LEFT | DT_END_ELLIPSIS);
@@ -1389,7 +1433,6 @@ static void targets_draw(uint32_t *px)
             continue;
         }
         RECT t = { 12, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fr, g_tl[i].name, t, sel ? (hos ? RGB(150, 0, 0) : RGB(0, 0, 0)) : hov ? lit : hos ? RGB(240, 70, 50) : blue, DT_LEFT | DT_END_ELLIPSIS);
-        if (capt) { RECT c2 = { TL_W - 30, y - 1, TL_W - 8, y + TL_ROW }; menu_text(dc, fw, "CPT", c2, sel ? RGB(0, 0, 0) : lit, DT_RIGHT); }
         if (g_worf_tgt && g_worf_tgt == g_tl[i].obj) {          /* Worf's target: a gold marker (hollow while he evades) */
             int ev = strstr(g_worf_msg, "EVADING") != NULL, cy = y + TL_ROW / 2 - 1;
             POINT tri[3] = { { 2, cy - 5 }, { 10, cy }, { 2, cy + 5 } };
@@ -1401,6 +1444,38 @@ static void targets_draw(uint32_t *px)
     GdiFlush();
     for (int y = 0; y < h; y++) for (int x = 0; x < TL_W; x++) px[(TL_Y0 + y) * 640 + TL_X0 + x] = bits[y * TL_W + x] & 0xFFFFFF;
 }
+/* TACTICS button, in the wide tactical layout left of the game's PHASERS / BOTH / TORPEDOES buttons (picture x 320-419,
+ * y 249-294, empty there), while DELEGATE is on: what Worf is doing (ATTACK, EVADE, STAND BY with no target) and whether he
+ * decides (AUTO, blue) or follows the captain's order (gold). A click cycles AUTO -> ATTACK -> EVADE -> AUTO. */
+enum { TB_X = 320, TB_Y = 249, TB_W = 100, TB_H = 46 };
+static int tactic_shown(void) { return g_layout == 2 && g_tactical && g_worf_on && g_tl_ent; }
+static int tactic_click(int x, int y, uint32_t buttons)
+{
+    static uint32_t last; int edge = (buttons & 1) && !(last & 1); last = buttons;
+    if (!tactic_shown() || x < TB_X || x >= TB_X + TB_W || y < TB_Y || y >= TB_Y + TB_H) return 0;
+    if (edge) { g_tactic_force = (g_tactic_force + 1) % 3; LOG("tactics: %s\n", g_tactic_force == 1 ? "ATTACK (ordered)" : g_tactic_force == 2 ? "EVADE (ordered)" : "AUTO"); }
+    return 1;
+}
+static void tactic_draw(uint32_t *cv)
+{
+    static HDC dc; static uint32_t *bits; static HFONT fs, fb;
+    if (!tactic_shown()) return;
+    if (!dc) {
+        BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = TB_W; bi.bmiHeader.biHeight = -TB_H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(NULL); SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0));
+        fs = menu_font(13, FW_SEMIBOLD, 0); fb = menu_font(19, FW_SEMIBOLD, 0);
+    }
+    int f = g_tactic_force, m = f ? f : g_worf_mode, hov = g_cv_x >= TB_X && g_cv_x < TB_X + TB_W && g_cv_y >= TB_Y && g_cv_y < TB_Y + TB_H;
+    COLORREF blue = RGB(28, 117, 186), gold = RGB(255, 170, 40), fill = f ? gold : blue;
+    if (hov) fill = f ? RGB(255, 205, 110) : RGB(110, 180, 240);
+    { RECT all = { 0, 0, TB_W, TB_H }; HBRUSH k = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &all, k); DeleteObject(k); }
+    { RECT t = { 2, 0, TB_W - 2, 14 }; menu_text(dc, fs, f ? "TACTICS: ORDERED" : "TACTICS: AUTO", t, f ? gold : blue, DT_CENTER); }
+    menu_round(dc, 0, 16, TB_W, TB_H, 12, fill, fill);
+    { RECT t = { 2, 16, TB_W - 2, TB_H }; menu_text(dc, fb, m == 1 ? "ATTACK" : m == 2 ? "EVADE" : "STAND BY", t, RGB(0, 0, 0), DT_CENTER | DT_VCENTER | DT_SINGLELINE); }
+    GdiFlush();
+    for (int y = 0; y < TB_H; y++) for (int x = 0; x < TB_W; x++) cv[(TB_Y + y) * 854 + TB_X + x] = bits[y * TB_W + x] & 0xFFFFFF;
+}
 /* ---- WIDESCREEN layout (854x480 picture). Other screens: the 640x480 picture in the middle. Tactical, while the game draws
  * its view into the host's buffer: the game's screen rearranged around a wider 3D view:
  *   top bar: game x 0-599 as is, the bar's end (game x 600-639) at 814-853, plain bar between;
@@ -1408,7 +1483,6 @@ static void targets_draw(uint32_t *px)
  *   3D view: x 319-852, y 23-242 (534x220) with the frame lines extended;
  *   weapons row (game x 316-639, y 247-295): moved 107 right, under the middle of the view;
  *   x 640-853, y 296-479: the Enterprise panel (shields, systems). ---- */
-static volatile int g_layout;                           /* 0: 640x480, 1: 854 wide with the game in the middle, 2: wide tactical */
 /* the game's HAIL (or BRIDGE) and ENGINEERING buttons (game x 488-611, y 390-423 and 424-457), side by side, smaller, on the
  * right end of the top bar; the two panels below the view, each PANEL_W wide */
 enum { BTN_GX = 488, BTN_GY = 390, BTN_GW = 124, BTN_GH = 34, BTN_W = 70, BTN_H = 19, BTN_CX = 853 - 2 * 70, BTN_CY = 0, PANEL_W = 185 };
@@ -1422,7 +1496,8 @@ static int wide_map(int x, int y, int *gx, int *gy)     /* picture position -> g
         *gx = x - TL_CX + TL_X0; return MAP_BTN; }
     if (y >= BTN_CY && y < BTN_CY + BTN_H && x >= BTN_CX && x < BTN_CX + 2 * BTN_W) {
         int i = (x - BTN_CX) / BTN_W; *gx = BTN_GX + (x - BTN_CX - i * BTN_W) * BTN_GW / BTN_W; *gy = BTN_GY + i * BTN_GH + (y - BTN_CY) * BTN_GH / BTN_H; return MAP_BTN; }
-    if (y < 21) { *gx = x < 600 ? x : x >= 814 ? x - 214 : 605; return MAP_GAME; }
+    if (y < 21) { if (x >= 600 && x < 814) { *gx = 479; *gy = 133; return MAP_HOST; }   /* the plain stretch of the bar: nobody's */
+                  *gx = x < 600 ? x : x - 214; return MAP_GAME; }
     if (y < 296 && x < 318) { *gx = x; return MAP_GAME; }
     if (y < 247) { int g = 479 + x - (WV_X + WV_W / 2); *gx = g < 319 ? 319 : g > 638 ? 638 : g; return MAP_VIEW; }
     if (y < 296) { if (x >= 423 && x < 747) { *gx = x - 107; return MAP_GAME; } *gx = 479; *gy = 133; return MAP_HOST; }
@@ -1702,6 +1777,7 @@ static LRESULT CALLBACK disp_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (m == WM_LBUTTONDOWN) { b |= 1; if (reg == MAP_HOST) hostb |= 1; } else if (m == WM_LBUTTONUP) { b &= ~1u; hostb &= ~1u; }
         else if (m == WM_RBUTTONDOWN) { b |= 2; if (reg == MAP_HOST) hostb |= 2; } else if (m == WM_RBUTTONUP) { b &= ~2u; hostb &= ~2u; }
         uint32_t bg = b & ~hostb;
+        if (tactic_click(g_cv_x, g_cv_y, b)) return 0;
         if (!menu_pointer(px, py, bg)) input_mouse(px, py, bg);
         return 0;
     }
@@ -1758,6 +1834,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 else if (++miss > 30 || (im >= 0 && im < 30)) { g_tactical = 0; g_zoom_init = 0; }
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
+            if (g_sndwalk_cut) { static uint32_t lc; uint32_t cc = *g_sndwalk_cut; if (cc != lc) { lc = cc; LOG("sound list: %u passes ended at a freed node\n", cc); } }
             {   static DWORD aslast; DWORD now = GetTickCount();
                 if (aslast && !g_paused && !g_pause_shown) g_as_play += now - aslast > 250 ? 250 : now - aslast;
                 aslast = now;
@@ -1779,12 +1856,16 @@ static DWORD WINAPI disp_thread(LPVOID unused)
             int L = !g_opt.wide ? 0 : g_tactical && g_wide_on && !g_paused && !g_pause_shown && vm->bpp == 8 ? 2 : 1;
             if (L != g_layout) { g_layout = L; g_disp_dirty = 1; LOG("picture layout %d\n", L); }
             static uint32_t cv[CV_WIDE * 480]; const uint32_t *out = px; int OW = 640;
-            int hostptr = 0, vptr = 0;
+            int hostptr = 0, lastptr = 0;
             if (L) {
                 int gx, gy, reg = wide_map(g_cv_x, g_cv_y, &gx, &gy);
-                if (L == 2) { view_overlay_find(snap, px); wide_compose(cv, px); }
+                if (L == 2) { view_overlay_find(snap, px); wide_compose(cv, px); tactic_draw(cv); }
                 else { memset(cv, 0, sizeof cv); for (int y = 0; y < 480; y++) memcpy(cv + y * CV_WIDE + CV_PILLAR, px + y * 640, 640 * 4); }
-                hostptr = reg == MAP_HOST || reg == MAP_BTN; vptr = reg == MAP_VIEW && L == 2;
+                /* who draws the pointer: in the wide layout always the host, last, straight onto the window (lastptr): the
+                 * 3D view and the target list go on top of the picture and cut off a pointer reaching into them, and the
+                 * bands above and below the view were nobody's. With the game in the middle: the host in the side bars and
+                 * at the game's right edge, where the game clips its own. */
+                hostptr = L == 1 && (reg == MAP_HOST || g_cv_x > CV_PILLAR + 640 - 12); lastptr = L == 2;
                 if (hostptr) pointer_draw_s(cv, CV_WIDE, 480, g_cv_x, g_cv_y, 1);
                 out = cv; OW = CV_WIDE;
             }
@@ -1809,7 +1890,6 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                         for (int y = Y0; y < Y1 && y < H; y++) for (int x = X0; x < X1 && x < W; x++) vb[y * W + x] = g_vo_c[i];
                     }
                     int vx0 = dr.left + WV_X * dw / OW, vy0 = dr.top + WV_Y * dh / 480, vx1 = dr.left + (WV_X + WV_W) * dw / OW, vy1 = dr.top + (WV_Y + WV_H) * dh / 480;
-                    if (vptr) pointer_draw_s(vb, W, H, (g_cv_x - WV_X) * W / WV_W, (g_cv_y - WV_Y) * H / WV_H, H / WV_H > 1 ? H / WV_H : 1);
                     BITMAPINFO bv = bi; bv.bmiHeader.biWidth = W; bv.bmiHeader.biHeight = -H;
                     SetStretchBltMode(dc, g_opt.smooth && (vx1 - vx0 != W) ? HALFTONE : COLORONCOLOR); SetBrushOrgEx(dc, 0, 0, NULL);
                     StretchDIBits(dc, vx0, vy0, vx1 - vx0, vy1 - vy0, 0, 0, W, H, vb, &bv, DIB_RGB_COLORS, SRCCOPY);
@@ -1823,6 +1903,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                     StretchDIBits(dc, lx0, ly0, lx1 - lx0, ly1 - ly0, 0, 0, TL_W, lh, lb, &bl, DIB_RGB_COLORS, SRCCOPY);
                 }
             }
+            if (lastptr) pointer_draw_dc(dc, dr, OW, g_cv_x, g_cv_y);
             g_frames_shown++;
             if (L == 2 && g_fire_shots > 0 && g_frames_shown % 2 == 0) {   /* testing (STTNG_HOST_SHOTFIRE=<prefix>): after Worf fires */
                 g_fire_shots--; char fn[300]; snprintf(fn, sizeof fn, "%sfire%u.bmp", getenv("STTNG_HOST_SHOTFIRE"), g_frames_shown); FILE *f = fopen(fn, "wb");
@@ -2887,30 +2968,6 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip += 1;          /* the push ebx it replaced */
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && c->Eip == g_obj[0].base + 0x1358b && g_sndwalk_patched) {
-        /* The sound update (obj1+0x134a4) walks the sound list (head obj2+0x9ee78; node: +0 sound, +8 next) and takes the next
-         * node before handling the current sound. For some states it calls obj1+0x1322c, which frees every finished sound in
-         * the list (obj1+0x12474); when that is the node the walk goes to next, the walk reads a freed (zeroed) node and the
-         * game crashed at obj1+0x1358e. So the next node must still be in the list, or this pass ends (the function's own exit,
-         * obj1+0x1359c, clears its busy flag; the update runs again moments later). */
-        static unsigned nodes, cut; static DWORD lt;
-        uint32_t node = c->Ebp, n = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x9ee78); int ok = 0;
-        for (int k = 0; n && k < 512; k++) {
-            if (n == node) { ok = 1; break; }
-            if (!sndlist_readable(n)) break;
-            n = *(uint32_t *)(uintptr_t)(n + 8);
-        }
-        nodes++;
-        if (GetTickCount() - lt > 30000) { lt = GetTickCount(); if (cut) LOG("sound list: %u nodes walked, %u passes ended at a freed node\n", nodes, cut); }
-        if (!ok) { cut++; if (cut <= 5) LOG("sound list: the next node (%08x) was freed during the update; pass ended\n", node);
-                   c->Eip = g_obj[0].base + 0x1359c; }
-        else { c->Ebx = *(uint32_t *)(uintptr_t)node; c->Eip += 3; }     /* mov ebx, [ebp] */
-        /* The game waits for sounds in a loop that traps here every few microseconds: interrupts must be delivered from here
-         * (a trap flag set by the timer thread is lost while the thread is in this handler), or no tick or sound callback ever
-         * runs and the sound being waited for never ends. */
-        sstep_settle(c);
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_nsl) {     /* testing: STTNG_HOST_SNDLIST, writes of the sound list head */
         for (int i = 0; i < g_nsl; i++) if (c->Eip == g_sl_at[i]) {
             uint32_t a = *(uint32_t *)(uintptr_t)(c->Eip + 1), old = *(uint32_t *)(uintptr_t)a;   /* mov [imm32], eax */
@@ -3313,12 +3370,45 @@ int main(int argc, char **argv)
             while (*p == ',' || *p == ' ') p++;
         }
     }
-    {   /* the sound update's list walk: check the next node is still in the list (see the INT3 handler for obj1+0x1358b) */
-        uint8_t *wp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x1358b), *xp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x1359c);
-        static const uint8_t want[] = { 0x8B, 0x5D, 0x00, 0x8A, 0x43, 0x5C }, xwant[] = { 0x31, 0xC9, 0x89, 0x0D };
-        if (!memcmp(wp, want, sizeof want) && !memcmp(xp, xwant, sizeof xwant) && *(uint32_t *)(xp + 4) == g_obj[1].base + 0x9ee74) {
-            wp[0] = 0xCC; g_sndwalk_patched = 1; LOG("sound list: walk check installed\n"); }
-        else LOG("warning: unexpected bytes at obj1+0x1358b; sound list walk not checked\n");
+    {   /* The sound update (obj1+0x134a4) walks the sound list (head obj2+0x9ee78; node: +0 sound, +8 next), taking the next
+         * node before it handles the current sound; handling it can free other sounds in the list (obj1+0x1322c frees every
+         * finished one; other paths too), and when that was the next node the walk read a freed (zeroed) node and the game
+         * crashed at obj1+0x1358e. The walk's first two instructions (obj1+0x1358b: mov ebx,[ebp]; mov al,[ebx+0x5c]) become
+         * a call of a stub that first looks for the node in the list: found, it does the same; not found, it ends the pass the
+         * game's own way (EBP = a dummy node whose next is 0, AL = 7: no state, so the loop's test of the next node ends it and
+         * its exit clears the busy flag; the next update handles the rest moments later). No trap: the game waits for sounds
+         * in a loop that runs this walk every few microseconds (an INT3 here stalled about one start-up in 40). */
+        uint8_t *wp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x1358b);
+        static const uint8_t want[] = { 0x8B, 0x5D, 0x00, 0x8A, 0x43, 0x5C, 0x8B, 0x6D, 0x08, 0x3C, 0x06 };
+        uint8_t *st = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (getenv("STTNG_HOST_NOSNDFIX")) LOG("sound list: walk check off (STTNG_HOST_NOSNDFIX)\n");
+        else if (st && !memcmp(wp, want, sizeof want)) {
+            uint32_t head = g_obj[1].base + 0x9ee78, dummy = (uint32_t)(uintptr_t)(st + 0x100);
+            g_sndwalk_cut = (volatile uint32_t *)(uintptr_t)(st + 0x120);
+            uint8_t *q = st, *jz, *je, *jnz;
+            *q++ = 0x51; *q++ = 0x52;                                           /* push ecx; push edx */
+            *q++ = 0x8B; *q++ = 0x0D; memcpy(q, &head, 4); q += 4;              /* mov ecx, [head] */
+            *q++ = 0xBA; { uint32_t n = 1024; memcpy(q, &n, 4); q += 4; }       /* mov edx, 1024 */
+            uint8_t *loop = q;
+            *q++ = 0x85; *q++ = 0xC9; *q++ = 0x74; jz = q++;                    /* test ecx, ecx; jz notfound */
+            *q++ = 0x39; *q++ = 0xE9; *q++ = 0x74; je = q++;                    /* cmp ecx, ebp; je found */
+            *q++ = 0x8B; *q++ = 0x49; *q++ = 0x08;                              /* mov ecx, [ecx+8] */
+            *q++ = 0x4A; *q++ = 0x75; jnz = q++; *jnz = (uint8_t)(loop - (jnz + 1));   /* dec edx; jnz loop */
+            *jz = (uint8_t)(q - (jz + 1));                                      /* notfound: */
+            *q++ = 0x5A; *q++ = 0x59;                                           /* pop edx; pop ecx */
+            *q++ = 0xBD; memcpy(q, &dummy, 4); q += 4;                          /* mov ebp, dummy */
+            *q++ = 0xBB; memcpy(q, &dummy, 4); q += 4;                          /* mov ebx, dummy */
+            *q++ = 0xB0; *q++ = 0x07;                                           /* mov al, 7 */
+            { uint32_t ca = (uint32_t)(uintptr_t)g_sndwalk_cut; *q++ = 0xFF; *q++ = 0x05; memcpy(q, &ca, 4); q += 4; }   /* inc dword [cut] */
+            *q++ = 0xC3;                                                        /* ret */
+            *je = (uint8_t)(q - (je + 1));                                      /* found: */
+            *q++ = 0x5A; *q++ = 0x59;                                           /* pop edx; pop ecx */
+            *q++ = 0x8B; *q++ = 0x5D; *q++ = 0x00; *q++ = 0x8A; *q++ = 0x43; *q++ = 0x5C;   /* mov ebx, [ebp]; mov al, [ebx+0x5c] */
+            *q++ = 0xC3;
+            int32_t rel = (int32_t)((uint32_t)(uintptr_t)st - ((uint32_t)(uintptr_t)wp + 5));
+            wp[0] = 0xE8; memcpy(wp + 1, &rel, 4); wp[5] = 0x90;                 /* call stub; nop */
+            g_sndwalk_patched = 1; LOG("sound list: walk check installed (stub %p, %d bytes)\n", st, (int)(q - st));
+        } else LOG("warning: unexpected bytes at obj1+0x1358b; sound list walk not checked\n");
     }
     if (getenv("STTNG_HOST_SNDLIST")) {        /* testing: the nine writes of the sound list head (mov [obj2+0x9ee78], eax) */
         static const uint32_t at[] = { 0x122f9, 0x123c5, 0x12422, 0x1259f, 0x1280c, 0x12a16, 0x131b9, 0x13544, 0x13b43 };

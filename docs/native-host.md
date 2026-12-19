@@ -447,6 +447,12 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     re-enter).
   - Test helpers: `STTNG_HOST_VIEWDIFF=<prefix>` (save the game's picture and the wide picture when more than stars is drawn in
     the game's view area), `STTNG_HOST_SHOTFIRE=<prefix>` (save the next frames and the full-resolution view when Worf fires).
+  - The pointer in the wide layout: the host draws it last, straight onto the window (`pointer_draw_dc`, each picture pixel
+    as the picture's scaling places it, so it lies exactly over the game's own where the game draws one). Before, it vanished
+    or was cut off where it reached into the 3D view or the target list (drawn on top afterwards) and in the bands just above
+    and below the view (y 21-23, 243-247), which nobody drew it in. The plain stretch of the top bar (x 600-813) sent the
+    pointer to game x 605, so the game drew a second one at the bar's end; it is now the host's (clicks there go nowhere).
+    With the game in the middle (layout 1) the host also draws it at the game's right edge, where the game clips its own.
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
 - **Worf's tactics.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
@@ -456,17 +462,26 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   6500 units, retargets freely, and in the fights tried never steered (its chase, which writes a destination: ship+0x1b8..
   +0x1c0, +0x1c4 = 1, speed at +0x190, was never reached). `[game] worf_tactics` (default 1) adds, in `worf_think`, run twice
   a second from the tactical frame's INT3 (game thread; when he fires the host calls the game's function from there):
-  - who: a ship counts as attacking while it is armed (phaser/torpedo capacity left) and once it aims at the Enterprise
-    and fires (its weapons' charge drops) or our shields drop. Worf takes the nearest attacker; a target picked in the list
-    is the captain's and overrides him (CPT in the list; picking it again hands back). With no one to fight his AI call is
-    skipped (INT3 at 0x84d71), so he holds fire; a disarmed ship is left alone unless the captain picks it.
+  - who: only the ship the captain picks in the target list (row NO TARGET at the top clears it); Worf never picks one.
+    With no target his AI call is skipped (INT3 at 0x84d71), so he holds fire. The game picks a target for the Enterprise by
+    itself when a fight starts, so with DELEGATE on the Enterprise's target (+0x548, which the list highlights) is kept at
+    the captain's: NO TARGET until he picks. A change made after DELEGATE went on and within 1.5 s of a click in the game's
+    own screen counts as the captain's pick. When the target is destroyed it goes back to NO TARGET.
+    A ship counts as attacking (red in the list) while it is armed (phaser/torpedo capacity left) and once it aims at the
+    Enterprise and fires (its weapons' charge drops), or our shields drop while no other ship aims at us. (Before, any drop
+    of our shields marked every ship aiming at us, so the Shuttle went red when only the Warbird fired.)
   - how: ATTACK closes in towards the side of the target whose shield section is weakest (its heading from its
     movement), at 999 / 600 / 300 as it gets near; phasers every ~1.5 s inside 6500, torpedoes as well once the target's
-    shields are under 35%. EVADE when our shields are under 30% or a fore section under 15%: away from the target (the
-    aft towards it, torpedoes from the aft tube) until our shields are back over 60%.
+    shields are under 35%. EVADE when our shields are under 30%: away from the target (the aft towards it, torpedoes from
+    the aft tube) until they are back over 60%. (A fore section under 15% used to start it too; with the rest fine the way
+    out came at once and he flipped between ATTACK and EVADE every half second; waiting for the section instead kept him
+    running all fight, as a section does not recover.)
   - the list shows attacking ships in red and a gold marker on the row of the ship Worf is fighting (hollow while he evades).
-    A destroyed ship (its +0x24 set to 1; the object stays, so it stays listed) is grey with DESTROYED and can't be picked;
-    Worf moves on to the next attacker. Seen in a 7-minute test fight: the Warbird destroyed, Worf onto the Shuttle.
+  - TACTICS button (wide tactical layout, left of PHASERS / BOTH / TORPEDOES at picture 320-419 x 249-294, empty there;
+    shown while DELEGATE is on): what Worf is doing (ATTACK, EVADE, STAND BY with no target) and who decides: TACTICS: AUTO
+    (blue) is Worf, TACTICS: ORDERED (gold) the captain. A click cycles AUTO -> ATTACK -> EVADE -> AUTO; an order holds
+    until changed (the target still comes from the list). Not in the 4:3 layouts, which have no room there.
+    A destroyed ship (its +0x24 set to 1; the object stays, so it stays listed) is grey with DESTROYED and can't be picked.
     What he is doing (ATTACKING AFT SHIELD, EVADING, STANDING BY) is only logged now; it was a line under the list.
   In a test fight: 22 phaser and 4 torpedo shots, the Warbird's shields from 1344 to 98.
 - **Crash fix: late single steps.** The timer thread delivers interrupts by setting the trap flag on the game thread; a
@@ -480,14 +495,19 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   first frees every finished sound in the whole list (obj1+0x12474, when obj1+0x125b8 says so); when that is the node the walk
   goes to next, the walk reads the freed node. A bug of the game's (the host's zero-length streaming samples, which finish at
   once, make it likelier). Traced with `STTNG_HOST_SNDLIST=1` (every write of the list head, with the interrupt state): all
-  on the main thread, so not an interrupt race. The fix: an INT3 on the walk's `mov ebx, [ebp]` (obj1+0x1358b) checks the node
-  is still in the list; if not, the pass ends through the function's own exit (obj1+0x1359c, which clears the busy flag) and
-  the rest of the list is handled by the next update moments later. Logged: each pass ended (first 5), and every 30 s the
-  count. The game waits for sounds in a loop that runs this walk every few microseconds, so the INT3 handler must deliver
-  pending interrupts itself (`sstep_settle`: the timer thread's trap flag is lost while the thread sits in the handler; without
-  it no tick or sound callback ran, the awaited sound never ended and the game stopped at start-up). The COUNT and SNDLIST
-  test hooks had the same flaw and do the same now. Result: 24 combat runs with Worf fighting, no crash; in 3 of them the
-  check ended a pass (each would have been this crash).
+  on the main thread, but that trace saw only writes of the head; freeing a node in the middle writes the node before it.
+  The fix: the walk's first two instructions (obj1+0x1358b, `mov ebx,[ebp]; mov al,[ebx+0x5c]`, 6 bytes) become `call stub;
+  nop`. The stub (57 bytes of machine code the host writes at start-up) looks for the node in the list: found, it does the
+  same two moves; not found, it ends the pass the game's own way (EBP = a dummy node whose next is 0, AL = 7: no state, so
+  the loop's test of the next node ends it and its exit clears the busy flag; the next update handles the rest moments
+  later) and counts it (logged by the display thread). `STTNG_HOST_NOSNDFIX` leaves the walk as it was (testing).
+  Tried first: an INT3 on the walk. The game waits for sounds in a loop that runs the walk every few microseconds, so it
+  trapped all the time; at first it never delivered interrupts (the timer thread's trap flag is lost while the thread sits
+  in a handler: no tick or sound callback ran and the game stopped at start-up), and delivering them from the handler
+  (`sstep_settle`, as early INT3 handlers do) still left rare start-up stalls. The COUNT and SNDLIST test hooks deliver
+  from their handlers too now. Then INT3s only after the two calls of obj1+0x1322c: 6 crashes in 24 fights, as other paths
+  free nodes too. Result with the stub: 24 fights, no crash, 5 passes ended at a freed node (each would have been this
+  crash).
 - Test helpers: `ms:S:secs` (log both ships' shields, weapons, positions, Worf's destination and AI timers once a second),
   `STTNG_HOST_COUNT=off,...` (count hits on obj1 offsets holding a push ebx or a call), `STTNG_HOST_NOTURN` (leave ship
   turning to the game).
