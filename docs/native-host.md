@@ -408,13 +408,17 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
   - The layout: top bar extended, with the game's HAIL (or BRIDGE) and ENGINEERING buttons shrunk side by side at its right
     end; grid, arrows and the tab panel as they are; the 3D view 534x220 at 319,23 (drawn by the host at full resolution over
     the scaled picture), the target list over its top right; the weapons row moved under the view's middle; in place of the
-    game's status box, two 185-wide panels: the target (its SENSORS pictures, top and side) and the Enterprise (its DAMAGE
-    pictures, shield bars, SHIELDS and SYSTEMS). Pointer positions are mapped back to the game's (`wide_map`); clicks on the
+    game's status box, two 185-wide panels with the same readings for the target and the Enterprise: the game's picture of
+    the ship, every shield section, the main systems grouped (sensors, phasers, torpedoes, tractor, life support, computer,
+    warp, impulse, reactor; only those the ship has) and the shields' total. Every ship's systems object is at ship+0x564
+    (the Enterprise's also at [obj2+0x996a8]): records at +0x20, count at +0x24. Pointer positions are mapped back to the game's (`wide_map`); clicks on the
     host's own parts don't reach the game.
   - Panel pictures: obj1+0x81ebb(mode) draws the open tab's panel (0 DAMAGE: the Enterprise, `[0x121380]+0xc`; 1 SENSORS: the
     target, `+4`). The ship pictures themselves are drawn only by the tab's page when it opens, so the host copies them from
     the back buffer while DAMAGE or SENSORS is open and keeps one per ship class (ship+0x1c), with the palette they were drawn
-    with (each tab loads its own colours for the upper entries); until a tab has been opened once its panel says so. The shield
+    with (each tab loads its own colours for the upper entries). For a class not kept yet the host has the game draw that
+    tab's page (obj1+0x21144, page [obj2+0x996a4] + 0x14 + tab * 16; DAMAGE 2, SENSORS 5) into the scratch screen first, and
+    puts the palette back. With DAMAGE open the game works out the target's shield colours as all zero; those are not taken. The shield
     sections use palette entries 245-255, set every frame from the ship's shields (obj2+0x12134c, the palette copy at
     0x11f9c7): an INT3 at obj1+0x72b74 (after the tab is drawn) has the game run 0x81ebb for both ships into a scratch screen
     (back buffer pointer [0x1534c] and the row table obj2+0x60350 swapped, the last-shown ship [0x121348] cleared) and keeps
@@ -429,6 +433,20 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     frame would be lost (not seen yet); the render size is chosen when tactical starts (resize then re-enter).
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
+- **Worf's chase.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
+  (obj1+0x67324) for the Enterprise each frame. It fires (fire orders through obj1+0x75e1a) only when the target is in an
+  arc, and steers only in some branches: its chase writes a destination (the target's position into ship+0x1b8..+0x1c0,
+  +0x1c4 = 1, speed at +0x190). In the fights tried it never reached them (target "near", under 40000; flag obj2+0x120dc0
+  set), so the Enterprise flew straight and rarely fired. `[game] worf_chase` (default 1): on the tactical frame's INT3 the
+  host sets that destination twice a second while the target is further than 1500 units (speed 999 beyond 5000, 400
+  closer); the game's own flight code turns and flies the ship, and Worf's torpedoes then hit. Phasers were not seen used.
+- **Crash fix: late single steps.** The timer thread delivers interrupts by setting the trap flag on the game thread; a
+  trap could land after another exception had already taken the request (and Windows reports the flag cleared). The
+  handler passed it on, the system's handlers (on the host's stack, while the game runs on its own stack) failed with
+  C0000029, and the game died ("jump to null" in the log, at random times). Such traps are now taken as late deliveries.
+- Test helpers: `ms:S:secs` (log both ships' shields, weapons, positions, Worf's destination and AI timers once a second),
+  `STTNG_HOST_COUNT=off,...` (count hits on obj1 offsets holding a push ebx or a call), `STTNG_HOST_NOTURN` (leave ship
+  turning to the game).
 - **Tactical map zoom (any layout).** The scroll wheel over the grid zooms it, and tactical starts 30% closer than the game's
   default. The map's scale block at obj2+0x77ae8: range (int, 40000 at the start), grid cells (int, 4-64, a cell is 193/cells
   pixels), four floats the projection reads; the marker size at 0x77b04 and a line value at 0x77ee4 go with it. The game's
