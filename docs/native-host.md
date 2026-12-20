@@ -557,3 +557,26 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - Test helpers: script steps `ms:P:` (wait for the game's pause panel, pressing Esc every 5 s; later times count from then)
   and `ms:V:` (auto-save at the next chance); `STTNG_HOST_ASLOG=1` (log the slot names after each auto-save);
   `STTNG_HOST_COUNTBT=1` with `STTNG_HOST_COUNT` (log the return addresses up the EBP chain on the first hits).
+
+## Tactical camera, WASD / strafe, bridge sides
+
+- **CAMERA buttons** (wide tactical, right of the weapons row; `[game] tactical_camera`): AUTO is the game's own cuts, SHIP keeps
+  the 3D view on the Enterprise, TARGET on the Enterprise's target (the Enterprise while it has none). The game's camera
+  object is the pointer at obj2+0x121344 (position at +0x1c, angles +0x10; obj1+0x7f7cc updates it each frame). It cuts to
+  ships through obj1+0x7f45c (event shots: a ship firing or hit, queued in the table at [obj2+0x121340]) and obj1+0x7f3d6
+  (ship, preset); the fall-back is the Enterprise. INT3s on both first bytes drop the event shots and swap the ship; the
+  captain's own VIEW button / camera key (obj1+0x7f924, return address obj1+0x7fa3a) are left alone.
+- **DELEGATE off, tactical:** W/A/S/D act as the arrow keys; Q/E slide the Enterprise sideways (the host adds the ship's right
+  vector, row 0 of the orientation matrix at ship+0x64, times 220 units/s to ship+0x12c; forward is row 1, up is Z).
+- **Bridge sides:** `host/bridge_sides.bin` (107 x 362 BGRX, left then right; made from an AI outpaint) is drawn in the side
+  bars while the 640 picture shows the bridge, recognised by the static pixels in `host/bridge_sig.h`.
+- Test hooks: `STTNG_HOST_CAMLOG=1` logs the camera object and ship positions every 500 ms.
+- **Viewscreen sides:** `host/viewscreen_sides.bin` does the same for the "Standby for transport" viewscreen scene (`vs_sig.h`).
+  Both strip files are AI outpaints of the game's own pictures, so they are gitignored (`*.bin`) and stay local; without them
+  the side bars are simply black. Both scenes are recognised while the palette fades (brightness is fitted from the signature).
+- **Palette hook:** INT3s on the game's four palette-upload loops (obj1+0x23b5f, 0x23c1a, 0xd3887, 0x23b20) do a whole
+  upload at once instead of one trapped OUT per colour byte (768 per palette); fades and the tactical load were mostly that.
+  `STTNG_HOST_NOPALHOOK=1` turns it off.
+- **Worf releases the ship:** the speed/destination he wrote (+0x190, +0x1b8, +0x1c4) are put back when he stands down, or
+  the game took the leftover speed 999 for a trip to warp on leaving tactical. `STTNG_HOST_KILLAT=ms` marks the hostiles
+  destroyed after that long (testing). FACE and the new EVADE (run to 12500, then hold) are described in the tactics notes.
