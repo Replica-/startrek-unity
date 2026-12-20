@@ -1295,12 +1295,12 @@ static void v_norm(float *v) { float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] 
 /* Worf steers by writing the ship's destination (+0x1b8, flag +0x1c4) and speed (+0x190). When he stops (DELEGATE off, the
  * target gone, the fight won) they are put back as they were before he started: left at 400-999 with a destination set, the
  * game takes the ship to be under way to it and, leaving the tactical screen after the fight, goes into warp. */
-static int g_driven; static float g_o_dst[3], g_o_spd; static uint8_t g_o_flag;
+static int g_driven; static uint32_t g_driven_ent; static float g_o_dst[3], g_o_spd; static uint8_t g_o_flag;
 static void worf_grab(uint32_t ent)
 {
     if (g_driven) return;
     memcpy(g_o_dst, (void *)(uintptr_t)(ent + 0x1b8), 12); g_o_spd = *(float *)(uintptr_t)(ent + 0x190); g_o_flag = *(uint8_t *)(uintptr_t)(ent + 0x1c4);
-    g_driven = 1;
+    g_driven = 1; g_driven_ent = ent;
 }
 static void worf_release(uint32_t ent)
 {
@@ -1370,6 +1370,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     memcpy(hostile_seen, hs, nh * 4); nseen = nh;               /* (a ship that left or was destroyed drops out) */
     memcpy(g_hostile, hs, nh * 4); g_nhostile = nh;
     g_worf_on = deleg;
+    if (getenv("STTNG_HOST_ENTDUMP")) { static int once; if (!once++) { LOG("entdump:"); for (int o = 0x170; o < 0x1d0; o += 4) LOG(" %x=%g/%08x", o, *(float *)(uintptr_t)(ent + o), *(uint32_t *)(uintptr_t)(ent + o)); LOG("\n"); } }
     {   /* testing: STTNG_HOST_KILLAT=ms marks every hostile ship destroyed (flag +0x24) that long after the first call */
         static DWORD t0; static int done; const char *ka = getenv("STTNG_HOST_KILLAT");
         if (ka && !done) { if (!t0) t0 = GetTickCount(); if (GetTickCount() - t0 > (DWORD)atoi(ka)) { done = 1; for (int i = 0; i < g_nhostile; i++) *(int32_t *)(uintptr_t)(g_hostile[i] + 0x24) = 1; LOG("test: %d hostile ships marked destroyed\n", g_nhostile); } } }
@@ -1416,6 +1417,8 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     g_worf_mode = mode;
     (void)weakfore;
     float *dst = (float *)(uintptr_t)(ent + 0x1b8); float *spd = (float *)(uintptr_t)(ent + 0x190);
+    /* the ship's own top impulse speed is at ent+0x1a8 (997 for the Enterprise; warp is above ~1050). 999 was past it. */
+    float vmax = *(float *)(uintptr_t)(ent + 0x1a8); if (!(vmax > 100.0f && vmax < 1040.0f)) vmax = 900.0f; vmax *= 0.9f;
     const char *who = g_tactic_force ? " (ORDERED)" : "";
     uint32_t fn = 0;
     if (mode == 2) {                                            /* EVADE: away from the target */
@@ -1425,7 +1428,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         float aw[3] = { -to[0], -to[1], -to[2] }; v_norm(aw);
         int clear = d >= EVADE_RANGE;
         for (int a = 0; a < 3; a++) dst[a] = E[a] + aw[a] * (clear ? 1000.0f : 8000.0f);
-        *(uint8_t *)(uintptr_t)(ent + 0x1c4) = 1; *spd = clear ? 40.0f : 999.0f;
+        *(uint8_t *)(uintptr_t)(ent + 0x1c4) = 1; *spd = clear ? 40.0f : vmax;
         if (clear) snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: EVADING, OUT OF RANGE, SHIELDS %d%%%s", me.tot, who);
         else snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: EVADING, RANGE %.0f OF %d, SHIELDS %d%%%s", d, (int)EVADE_RANGE, me.tot, who);
         if (!cloaked && !blk && d < 7000 && tick - last_tp > 900) { last_tp = tick; fn = g_obj[0].base + 0x75e1a; args[0] = ent; args[1] = 0; args[2] = 0; *nargs = 3; }
@@ -1542,7 +1545,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     v_norm(h);
     for (int a = 0; a < 3; a++) dst[a] = E[a] + h[a] * 3000.0f;
     *(uint8_t *)(uintptr_t)(ent + 0x1c4) = 1;
-    *spd = d > rng + 3000 ? 999.0f : 400.0f;
+    *spd = d > rng + 3000 ? vmax : 400.0f;
     /* round yet? our own movement over the last half second against the heading wanted */
     int round = 0;
     if (have_prev) { float mv[3] = { E[0] - Eprev[0], E[1] - Eprev[1], E[2] - Eprev[2] };
@@ -2228,6 +2231,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 int was = g_tactical;
                 if (tv) { miss = 0; g_tactical = 1; }
                 else if (++miss > 30 || (im >= 0 && im < 30)) { g_tactical = 0; g_zoom_init = 0; }
+                if (was && !g_tactical && g_driven) worf_release(g_driven_ent);
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             if (g_sndwalk_cut) { static uint32_t lc; uint32_t cc = *g_sndwalk_cut; if (cc != lc) { lc = cc; LOG("sound list: %u passes ended at a freed node\n", cc); } }
