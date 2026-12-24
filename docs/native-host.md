@@ -360,8 +360,13 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - The game's pause panel is recognised by 64 of its pixels (`g_pause_sig`, captured from the game; 52 must match, since the
   pointer or a lit button may cover some). While it is up, the host draws an OPTIONS button in its empty bottom-left corner
   (146,430)-(286,466), beside RESUME; a click there opens the options panel and is kept from the game.
-- The game draws its own pointer into the picture, so the OPTIONS button and the options panel covered it; the host draws a copy
-  of it (`g_arrow`, taken from a capture; tip at the mouse position) on top whenever the pointer is over either.
+- **Pointer.** A Windows pointer, moved by Windows itself, so it does not wait for the game or the picture (`cursor_update`). The game
+  drew its own from its mouse callback (obj1+0x248fd -> 0x24600), so it lagged by the callback's turn and a presented frame (33 ms
+  typical, 68 at worst in a 1708x960 window). obj1+0x24600 is patched to a plain return, and the pointer is made from the game's data:
+  picture [obj2+0x683b8] (pairs of AND, XOR bytes), size +0x683a8/ac, tip +0x683b0/b4, hide count +0x683c0; scaled with the picture and
+  remade when the picture, palette or size changes. The options panel uses a copy of the arrow (`g_arrow`). INT 33h AX=4 (the game moving
+  the pointer) is answered with a move event at the real position. Saved test frames no longer show a pointer;
+  `STTNG_HOST_SHOTCURSOR=<prefix>` saves each pointer picture.
 - Crash on the TACTICAL button: a REP MOVSD (obj1+0x6629) read 3 bytes past the end of a DPMI 0501 block into the next,
   uncommitted page. DOS has memory there, so the game never noticed. Each block is now backed up to a 64 KB boundary with
   at least 64 KB to spare after its end.
@@ -447,12 +452,7 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
     re-enter).
   - Test helpers: `STTNG_HOST_VIEWDIFF=<prefix>` (save the game's picture and the wide picture when more than stars is drawn in
     the game's view area), `STTNG_HOST_SHOTFIRE=<prefix>` (save the next frames and the full-resolution view when Worf fires).
-  - The pointer in the wide layout: the host draws it last, straight onto the window (`pointer_draw_dc`, each picture pixel
-    as the picture's scaling places it, so it lies exactly over the game's own where the game draws one). Before, it vanished
-    or was cut off where it reached into the 3D view or the target list (drawn on top afterwards) and in the bands just above
-    and below the view (y 21-23, 243-247), which nobody drew it in. The plain stretch of the top bar (x 600-813) sent the
-    pointer to game x 605, so the game drew a second one at the bar's end; it is now the host's (clicks there go nowhere).
-    With the game in the middle (layout 1) the host also draws it at the game's right edge, where the game clips its own.
+  - The plain stretch of the top bar (x 600-813) belongs to the host: clicks there go nowhere.
   - Test helpers: script step `ms:W:x:y:b` (pointer at a picture position, through the mapping), `STTNG_HOST_SHOTVIEW` (also
     save the full-resolution view).
 - **Worf's tactics.** With DELEGATE on (byte +0x75 of [obj2+0x996a4], with obj2+0x120d95 set) the game runs Worf's AI
@@ -594,13 +594,16 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - Warp: ships are run by "TACTICS" scripts (`*.BIN`). Only `ENTERPRS.BIN`, page WARP_TO_STARBASE (command 44, argument 2), ends
   a fight by warping out: obj1+0x7ef28 orders a course (obj2+0x120350 = 1, speed 730) and exit code 0x104. The host refuses it
   while DELEGATE is on. What makes the game pick that page is not known. The log has `course:` lines for these variables.
-- The order above is not the only way: a mission script can lay in a course too (obj1+0x928e6 sets obj2+0x120350), seen after a won
-  fight. Every warp-out film is played by obj1+0x36566, "engage" of the navigation screen, called by its button or by the screen
-  itself for an ordered course (return address obj1+0x33a1f). The host refuses it when navigation opened within
-  60 s of tactical (button: within 3 s), unless the captain set the course (computer screen, obj1+0x44dbf) or the host let a warp out
-  of tactical through; the log line starts with `engage:`. Test: `STTNG_HOST_WARPAT=ms STTNG_HOST_WARPNOW=1` orders such a course in
-  mid-fight, `STTNG_HOST_NOGUARD=1` lets it go. Cause and timing: destroying a ship
-  (obj1+0x6b1c7) runs the mission script at once, before its explosion has played, so the explosion shows when tactical is back.
+- **The warp in the middle of a fight** is a different thing: the jump obj1+0x7e8c1(ship). It plays a warp-out film, moves the ship
+  far along its heading, empties both warp engines and returns to the same fight (standing down the alert if all enemies are then
+  110000 away). With DELEGATE on the game's captain AI (obj1+0x67324) flies the Enterprise under the host's Worf and orders it when
+  its target is about to blow itself up. An enemy under 20% strength starts a self-destruct (obj1+0x65bdc: ship+0x7a8 = now +
+  5820 ticks, 20 s); in the last 1455 ticks (5 s) the AI jumps. At zero (obj1+0x6ca4d, 0x6bc04) the blast hits the ship it was
+  targeting three times, each ((11250 - d/2) / 714 + 6.75)^2 * strength * 64 / 250, nothing beyond d = 22500. A ship destroyed by
+  weapons does no such damage. The host's Worf leaves as soon as the countdown starts: straight away from the ship at full
+  impulse, whatever his orders, with a banner over the 3D view. 900 ticks before the end he works out from his real opening speed
+  whether he will be beyond 22500, and orders the jump himself if not; the AI's own order is refused meanwhile. Test:
+  `STTNG_HOST_DOOMAT=ms` starts the first hostile's countdown, `STTNG_HOST_DOOMLEFT=ticks` sets its length.
 - Worf's target: the captain's pick; with none, the first ship seen firing at the Enterprise, unless NO TARGET was picked.
 - Testing without a save: `STTNG_HOST_NOSAVE=1`, script `1:U:` (new game, opening fight after ~40 s). `STTNG_HOST_KILLAT`,
   `BOOMAT`, `WARPAT` (ms after tactical opens) destroy the Warbird, show only its explosion, order the warp
@@ -617,12 +620,31 @@ It needs WIDESCREEN; the other screens and the game's own FULL view stay 256-col
   and 11 have holes where the texel is 0.
 - **Drawing.** 8 worker threads, bands of 32 rows, SSE2, perspective-correct bilinear sampling with mipmaps. tcdraw.c is compiled
   separately (-O3 -msse2) because the rest of the host must not use SSE on the game's stack.
+- **Exact corners.** The game rounds projected corners to whole pixels and depth to a few hundred steps, so each corner of a slowly
+  moving ship jumped by itself. It keeps the corners before projection next to them (projected obj2+0x17184c with obj2+0x171dc4, and
+  0x1712d4 with 0x170fb4 when the clipper has swapped them; 16 bytes each: x, y, distance, clip flags). The host projects those again
+  without rounding; a triangle whose exact corners are more than a pixel from the game's keeps the rounded ones (`tc_check`).
+- **Smooth edges, closed gaps.** Bands are drawn 2x as fine both ways (`TC_AA`) and averaged. Ship parts whose edges do not quite meet
+  let space show through as dotted black lines; `tc_close_gaps` fills empty runs of up to 4 fine pixels between equally distant surfaces.
+- **Light.** The game has one light plus 0.55 from everywhere, so ships looked flat. `tc_lights` rewrites its table (obj2+0x146f64, count
+  +0x14707c, light from everywhere +0x147088) every frame of the wide view: a strong sun, a weak light from the other side, 0.30 from
+  everywhere. The sun stays put, so a ship's lit side changes as it turns. Coloured parts of the Enterprise's textures (engines, lit
+  windows) shine by themselves (`glow`). Test: `STTNG_HOST_LIGHT=all,x,y,z,x,y,z` (the length of x,y,z is the strength).
+- **Enterprise textures** in `host/hd` are 2048x2048 (the 1024 ones, kept in `host/hd/1024`, upscaled with Real-ESRGAN x4plus and halved).
+  The damaged copy of one takes about 60 ms to make, once, when that part is first hit.
+- **Sky** (`host/tcsky.h`). The game's own stars are 2D dots pushed about by the camera's turn, repeated every 320 pixels in the wide
+  view. The true-colour view has 15000 stars fixed in space, a Milky Way and nebulae, made from noise at the start (about 0.4 s, on its
+  own thread; black until then). The camera is the library's view matrix, obj2+0x121e94 (point of the view = point of space * matrix;
+  the middle axis is up), read at the first polygon of a frame. Kept dark so that ships and shots stand out: `sky_colour`.
+- **One blit per frame.** The window picture is made of several blits (the whole at 480 lines, the sharp view on top, target list,
+  pointer). Done on the window itself, the compositor showed the coarse view without the sharp one in 7-12% of samples: the ship
+  seemed to vibrate. They now go to a bitmap that is copied to the window once.
 - **Textures.** `host/hd/NAME.bmp` (24-bit, any size) replaces the game's `TEXTURE\NAME.IMG`; without it the 8-bit texture is used.
   The folder is not in git (made from game art). A thread of its own reads all of it when the game starts (1 to 30 s, by how busy
   the disk is); until a picture is there its 8-bit version is shown, so a fight never waits for the disk. Holes come from the 8-bit original. A ship that is hit gets a nameless copy of its
   texture with burn marks: a copy that matches at least half of a known original gets the full-colour texture, darkened the same way.
 - **Effects.** Small nameless pictures with holes (explosion frames, shield hits) are enlarged 4x, smooth and with soft edges.
-- **Speed.** 280-325 frames per second at 2048x840 in a test fight, next to 150-180 for the game's own drawing (both at once).
+- **Speed.** 210-250 frames per second at 2048x840 in a test fight (280-325 before the 2x finer drawing), next to 150-180 for the game's own drawing (both at once).
 - **Making them.** `tools/ships/conv_ship.py` with `HD=2` writes `OUT/hd/*.bmp` next to the 8-bit textures of a converted ship.
   `tools/ships/mkhd.py` makes the rest from the game's textures upscaled 4x (Real-ESRGAN). The upscaler can fail halfway on a busy
   GPU and still write garbage; mkhd.py compares each picture with its original and leaves out those that do not match.

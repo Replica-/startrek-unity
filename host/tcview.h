@@ -15,7 +15,7 @@
 #include "tcdraw.h"
 
 static TcFrame *g_tcf[2]; static int g_tc_cur;                    /* the one being recorded; the other is being drawn */
-uint32_t *g_tc_col; static uint32_t *g_tc_show; float *g_tc_z;      /* WBUF_P x WBUF_H; colour 0 = nothing drawn (the background) */
+uint32_t *g_tc_col; static uint32_t *g_tc_show; static TcScratch *g_tc_scr;   /* WBUF_P x WBUF_H; colour 0 = nothing drawn (the background) */
 static TcTex *g_tc_tex[TC_NTEX]; static uint32_t g_tc_frame;
 static volatile LONG g_tc_band, g_tc_left; static HANDLE g_tc_go, g_tc_done; static TcFrame *volatile g_tc_job;
 static int g_tc_ready, g_tc_pending; static uint8_t *g_tc_tramp[2];
@@ -184,6 +184,7 @@ static TcTex *tc_texture(uint32_t surf)
             if (slot < 0) return NULL;
         }
         t = calloc(1, sizeof *t); if (!t) return NULL;
+        DWORD ms = timeGetTime();
         t->texels = tx; t->sum = sum; t->palsum = g_tc_pal_now; t->w = w; t->h = h;
         uint32_t o2 = g_obj[1].base, nd = *(uint32_t *)(uintptr_t)(o2 + 0x146998);
         for (int i = 0; nd >= 0x10000 && i < 2000; i++) {
@@ -204,13 +205,16 @@ static TcTex *tc_texture(uint32_t surf)
             if (!t->name[0]) {                                      /* uses the FPU: keep what the game has in it */
                 uint8_t fpu[108]; __asm__ volatile ("fnsave %0" : "=m"(fpu) : : "memory"); tc_soften(t); __asm__ volatile ("frstor %0" : : "m"(fpu) : "memory"); }
         }
+        t->glow = t->hd && (!_stricmp(t->name, "SAUCTOP.IMG") || !_stricmp(t->name, "SAUCBOT.IMG") || !_stricmp(t->name, "HULSIDE.IMG"));
         tc_mips(t); g_tc_tex[slot] = t; if (!t->orig) g_tc_bytes += tc_size(t);
-        { static int nlog; if (nlog++ < 80) LOG("true colour: texture %s %dx%d%s (%dx%d)\n", t->name[0] ? t->name : "?", w, h, t->hd == 1 ? ", full-colour version" : t->hd ? ", full-colour version, damaged" : "", t->m[0].w, t->m[0].h); }
+        { static int nlog; if (nlog++ < 80) LOG("true colour: texture %s %dx%d%s (%dx%d), %u ms\n", t->name[0] ? t->name : "?", w, h, t->hd == 1 ? ", full-colour version" : t->hd ? ", full-colour version, damaged" : "", t->m[0].w, t->m[0].h, (unsigned)(timeGetTime() - ms)); }
     }
     t->used = g_tc_frame; ls = surf; lf = g_tc_frame; lt = tx; l = t;
     return t;
 }
 
+/* Which way the camera looks: the library's view matrix, obj2+0x121e94 (a point of the view = point of space * matrix). */
+static void __attribute__((target("general-regs-only"))) tc_camera(TcFrame *f) { const uint32_t *s = (const uint32_t *)(uintptr_t)(g_obj[1].base + 0x121e94); uint32_t *d = (uint32_t *)f->m; for (int i = 0; i < 9; i++) d[i] = s[i]; }
 /* From the game's drawing functions, on the game's stack: integers only (the game may hold values on the x87 stack). */
 typedef void (*tc_fn)(int32_t *, uint32_t, uint32_t, int, int);
 static void __attribute__((force_align_arg_pointer, target("general-regs-only"))) tc_poly(int32_t *v, uint32_t surf, uint32_t type, int n, int trans, int noz)
@@ -220,12 +224,23 @@ static void __attribute__((force_align_arg_pointer, target("general-regs-only"))
     int flat = ty == 0 || ty == 3 || ty == 4 || ty == 7; TcTex *t = NULL; uint32_t fc = 0;
     if (flat) { uint32_t r = surf >> 10 & 31, g = surf >> 5 & 31, b = surf & 31; fc = (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2); }
     else if (!(t = tc_texture(surf))) return;
+    /* The library keeps the corners before projection next to the projected ones it passes: two pairs of buffers (the clipper goes back
+     * and forth between them). x = int(X * focal / Z + 0.5) + middle. The worker projects them again, without rounding (tcdraw.c). */
+    uint32_t o2 = g_obj[1].base, at = (uint32_t)(uintptr_t)v - o2; const uint32_t *ex = NULL;
+    if (at == 0x17184c) ex = (const uint32_t *)(uintptr_t)(o2 + 0x171dc4); else if (at == 0x1712d4) ex = (const uint32_t *)(uintptr_t)(o2 + 0x170fb4);
+    if (!f->n) { memcpy(&f->fx, (const void *)(uintptr_t)(o2 + 0x121e74), 8); memcpy(&f->fy, (const void *)(uintptr_t)(o2 + 0x121e7c), 8); memcpy(&f->zk, (const void *)(uintptr_t)(o2 + 0x124c4), 8);
+                 f->cx = *(int32_t *)(uintptr_t)(o2 + 0x121ecc); f->cy = *(int32_t *)(uintptr_t)(o2 + 0x121ec8); tc_camera(f); }
+    int solid = !noz && trans < 0x100 && ty != 2 && ty != 6 && ty != 9 && ty != 11;
     for (int k = 1; k + 1 < n && f->n < TC_MAXT; k++) {
         TcTri *q = &f->t[f->n]; const int32_t *s[3] = { v, v + 7 * k, v + 7 * (k + 1) };
         int y0 = s[0][1], y1 = y0; for (int i = 1; i < 3; i++) { if (s[i][1] < y0) y0 = s[i][1]; if (s[i][1] > y1) y1 = s[i][1]; }
-        if (y0 >= y1 || y1 < 0 || y0 >= f->H || y0 < -30000 || y1 > 30000) continue;
+        int x0 = s[0][0], x1 = x0; for (int i = 1; i < 3; i++) { if (s[i][0] < x0) x0 = s[i][0]; if (s[i][0] > x1) x1 = s[i][0]; }
+        if ((y0 >= y1 && !ex) || y1 < 0 || y0 > f->H || y0 < -30000 || y1 > 30000 || x1 < 0 || x0 > f->W) continue;
         for (int i = 0; i < 3; i++) for (int j = 0; j < 7; j++) q->v[i][j] = s[i][j];
-        q->tex = t; q->flat = fc; q->type = ty; q->noz = noz; q->trans = trans < 0x100 ? 0 : trans; q->y0 = y0; q->y1 = y1; f->n++;
+        q->tex = t; q->flat = fc; q->type = ty; q->noz = noz; q->trans = trans < 0x100 ? 0 : trans; q->y0 = y0; q->y1 = y1;
+        q->x0 = x0 < -30000 ? -30000 : x0; q->x1 = x1 > 30000 ? 30000 : x1; q->exact = ex != NULL;
+        if (ex) { const uint32_t *e[3] = { ex, ex + 4 * k, ex + 4 * (k + 1) }; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) q->p[i][j] = e[i][j]; }
+        f->n++; if (solid) f->solid = f->n;
     }
 }
 static void tc_hook_z(int32_t *v, uint32_t s, uint32_t t, int n, int a) { tc_poly(v, s, t, n, a, 0); }
@@ -233,9 +248,10 @@ static void tc_hook_noz(int32_t *v, uint32_t s, uint32_t t, int n, int a) { tc_p
 
 static DWORD WINAPI __attribute__((force_align_arg_pointer)) tc_worker(void *arg)
 {
+    TcScratch *scr = g_tc_scr + (intptr_t)arg;
     for (;;) {
-        WaitForSingleObject(g_tc_go, INFINITE); TcFrame *f = g_tc_job; int nb = (f->H + TC_BAND - 1) / TC_BAND; LONG b;
-        while ((b = InterlockedIncrement(&g_tc_band) - 1) < nb) tc_draw_band(f, b);
+        WaitForSingleObject(g_tc_go, INFINITE); TcFrame *f = g_tc_job; int nb = (f->H + TC_BAND - 1) / TC_BAND; LONG b; tc_sky_stars(f, scr);
+        while ((b = InterlockedIncrement(&g_tc_band) - 1) < nb) tc_draw_band(f, b, scr);
         if (!InterlockedDecrement(&g_tc_left)) {                    /* the last one out hands the picture to the display */
             AcquireSRWLockExclusive(&g_wide_lock); uint32_t *s = g_tc_show; g_tc_show = g_tc_col; g_tc_col = s; ReleaseSRWLockExclusive(&g_wide_lock);
             SetEvent(g_tc_done);
@@ -243,18 +259,51 @@ static DWORD WINAPI __attribute__((force_align_arg_pointer)) tc_worker(void *arg
     }
     return 0;
 }
+static DWORD WINAPI __attribute__((force_align_arg_pointer)) tc_sky_thread(LPVOID a) { (void)a; DWORD t = GetTickCount(); tc_sky_make(); LOG("true colour: sky made in %u ms\n", (unsigned)(GetTickCount() - t)); return 0; }
 static int g_tc_nthr;
+/* The exact corners must be the ones the game projected: within a pixel of its own, or the rounded ones are used. The clipper does not
+ * always work out the exact ones (at the edges of the view it cuts the projected polygon). Uses the FPU: only from tc_next_frame. */
+static void __attribute__((noinline)) tc_check(TcFrame *f)
+{
+    uint8_t fpu[108]; __asm__ volatile ("fnsave %0" : "=m"(fpu) : : "memory"); int bad = 0, ex = 0;
+    for (int n = 0; n < f->n; n++) {
+        TcTri *q = &f->t[n]; if (!q->exact) continue;
+        ex++;
+        for (int i = 0; i < 3 && q->exact; i++) {
+            float p[3]; memcpy(p, q->p[i], sizeof p); if (!(p[2] > 1e-3f && p[2] < 1e9f)) { q->exact = 0; break; }
+            double x = p[0] * f->fx / p[2] + f->cx - q->v[i][0], y = p[1] * f->fy / p[2] + f->cy - q->v[i][1];
+            if (!(x > -1.01 && x < 1.01 && y > -1.01 && y < 1.01)) q->exact = 0;
+        }
+        bad += !q->exact;
+    }
+    __asm__ volatile ("frstor %0" : : "m"(fpu) : "memory");
+    static DWORD t; if (f->n > 100 && GetTickCount() - t > 30000) { t = GetTickCount(); LOG("true colour: %d triangles, %d with exact corners, %d refused\n", f->n, ex - bad, bad); }
+}
+/* The lights. The game has one, plus 0.55 of light from everywhere: hardly any shade. Its table at obj2+0x146f64 (28 bytes each: 1 =
+ * from a direction, the direction, the same in the axes of the ship being drawn; count +0x14707c, light from everywhere +0x147088)
+ * is filled in anew here for each frame of the wide view: a strong sun, a weak light from the other side, a dark shadow side. The
+ * length of the direction is the light's strength. Floats as bits: no FPU on the game's thread. */
+static float g_tc_light[7] = { 0.30f, 0.45f, -0.70f, -0.82f, -0.26f, 0.16f, 0.24f };   /* everywhere; sun x, y, z; other side x, y, z */
+static void tc_lights(void)
+{
+    uint32_t o2 = g_obj[1].base; const uint32_t *l = (const uint32_t *)g_tc_light; uint32_t *t = (uint32_t *)(uintptr_t)(o2 + 0x146f64);
+    if (*(int32_t *)(uintptr_t)(o2 + 0x14707c) < 1) return;            /* the game has not set up its own */
+    for (int i = 0; i < 2; i++) { t[7 * i] = 1; for (int k = 0; k < 3; k++) t[7 * i + 1 + k] = l[1 + 3 * i + k]; }
+    *(int32_t *)(uintptr_t)(o2 + 0x14707c) = 2; *(uint32_t *)(uintptr_t)(o2 + 0x147088) = l[0];
+}
 /* Start of a tactical frame (game thread): hand the finished frame to the workers and begin recording the next. */
 static void tc_next_frame(int W, int H)
 {
     if (!g_tc_ready) return;
     tc_wait(); TcFrame *f = g_tcf[g_tc_cur];
     if (f->W == W && f->H == H) {
+        if (!f->n) tc_camera(f);                                   /* nothing in view but the sky; the projection is the last one's */
+        tc_check(f);
         g_tc_job = f; g_tc_band = 0; g_tc_left = g_tc_nthr; g_tc_pending = 1; ReleaseSemaphore(g_tc_go, g_tc_nthr, NULL);
         { static uint32_t mx; if ((uint32_t)f->n > mx + mx / 4) { mx = f->n; LOG("true colour: %u triangles in a frame\n", mx); } }
         g_tc_cur ^= 1; f = g_tcf[g_tc_cur];
     }
-    f->n = f->stars = 0; f->W = W; f->H = H; g_tc_frame++;
+    f->n = f->solid = 0; f->W = W; f->H = H; g_tc_frame++;
     uint32_t o2 = g_obj[1].base, ps = tc_palsum();
     if (ps != g_tc_pal_now) {
         g_tc_pal_now = ps;
@@ -264,12 +313,7 @@ static void tc_next_frame(int W, int H)
     #define TC_B(a) ({ int32_t q_ = *(int32_t *)(uintptr_t)(o2 + (a)); q_ < 0 ? 0u : q_ > 255 ? 255u : (uint32_t)q_; })
     g_tc_fog = TC_B(0x17048c) << 16 | TC_B(0x170494) << 8 | TC_B(0x170484);
     #undef TC_B
-}
-static void tc_star(int x, int y, uint8_t p)
-{
-    TcFrame *f = g_tcf[g_tc_cur]; if (!g_tc_ready || f->stars >= TC_STARS) return;
-    const uint8_t *c = g_pal[p]; f->star[f->stars].x = x; f->star[f->stars].y = y;
-    f->star[f->stars++].c = 0xFF000000u | (c[0] * 255 / 63) << 16 | (c[1] * 255 / 63) << 8 | (c[2] * 255 / 63);
+    if (g_opt.tc) tc_lights();
 }
 static void tc_clear(void) { if (g_tc_ready) { tc_wait(); memset(g_tc_show, 0, WBUF_P * WBUF_H * 4); g_tcf[0]->W = g_tcf[1]->W = 0; } }
 
@@ -301,16 +345,18 @@ static void tc_install(void)
     static const uint8_t want[6] = { 0x53, 0x56, 0x57, 0x83, 0xEC, 0x04 }; static const uint32_t at[2] = { 0xacd70, 0xaceb8 };
     uint8_t *p[2]; for (int i = 0; i < 2; i++) { p[i] = (uint8_t *)(uintptr_t)(g_obj[0].base + at[i]); if (memcmp(p[i], want, 6)) { LOG("warning: unexpected bytes at obj1+%x; no true colour\n", at[i]); return; } }
     GetModuleFileNameA(NULL, g_tc_dir, sizeof g_tc_dir); char *sl = strrchr(g_tc_dir, '\\'); if (sl) sl[1] = 0;
-    tc_hd_start();
+    { const char *e = getenv("STTNG_HOST_LIGHT"); float *l = g_tc_light; if (e) sscanf(e, "%f,%f,%f,%f,%f,%f,%f", l, l + 1, l + 2, l + 3, l + 4, l + 5, l + 6); }   /* testing */
+    tc_hd_start(); { HANDLE t = CreateThread(NULL, 0, tc_sky_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
     for (int i = 0; i < 2; i++) { g_tcf[i] = calloc(1, sizeof(TcFrame)); if (!g_tcf[i]) return; }
-    uint8_t *mem = calloc(1, 3 * WBUF_P * WBUF_H * 4 + 64), *tr = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    uint8_t *mem = calloc(1, 2 * WBUF_P * WBUF_H * 4 + 64), *tr = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!mem || !tr) { LOG("warning: no memory for the true-colour view\n"); return; }
     mem = (uint8_t *)(((uintptr_t)mem + 63) & ~(uintptr_t)63);
-    g_tc_col = (uint32_t *)mem; g_tc_show = g_tc_col + WBUF_P * WBUF_H; g_tc_z = (float *)(g_tc_show + WBUF_P * WBUF_H);
+    g_tc_col = (uint32_t *)mem; g_tc_show = g_tc_col + WBUF_P * WBUF_H;
     for (int i = 0; i < 1024; i++) g_tc_knee[i] = i < 180 ? i : (uint8_t)(180 + 75 * (1 - exp(-(i - 180) / 75.0)));
     SYSTEM_INFO si; GetSystemInfo(&si); g_tc_nthr = (int)si.dwNumberOfProcessors - 2; if (g_tc_nthr > TC_THREADS) g_tc_nthr = TC_THREADS; if (g_tc_nthr < 1) g_tc_nthr = 1;
+    g_tc_scr = VirtualAlloc(NULL, g_tc_nthr * sizeof *g_tc_scr, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!g_tc_scr) { LOG("warning: no memory for the true-colour view\n"); return; }
     g_tc_go = CreateSemaphoreA(NULL, 0, 64, NULL); g_tc_done = CreateEventA(NULL, FALSE, FALSE, NULL);
-    for (int i = 0; i < g_tc_nthr; i++) CloseHandle(CreateThread(NULL, 0, tc_worker, NULL, 0, NULL));
+    for (int i = 0; i < g_tc_nthr; i++) CloseHandle(CreateThread(NULL, 0, tc_worker, (LPVOID)(intptr_t)i, 0, NULL));
     for (int i = 0; i < 2; i++) {
         uint8_t *q = g_tc_tramp[i] = tr + 16 * i; memcpy(q, want, 6); q[6] = 0xE9; *(int32_t *)(q + 7) = (int32_t)(p[i] + 6 - (q + 11));
         p[i][0] = 0xE9; *(int32_t *)(p[i] + 1) = (int32_t)((uint8_t *)(uintptr_t)(i ? tc_hook_noz : tc_hook_z) - (p[i] + 5));
