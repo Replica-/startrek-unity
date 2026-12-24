@@ -580,3 +580,49 @@ warpout1, warpout3, basarriv, zooarriv and warnshot played back to back; not wat
 - **Worf releases the ship:** the speed/destination he wrote (+0x190, +0x1b8, +0x1c4) are put back when he stands down, or
   the game took the leftover speed 999 for a trip to warp on leaving tactical. `STTNG_HOST_KILLAT=ms` marks the hostiles
   destroyed after that long (testing). FACE and the new EVADE (run to 12500, then hold) are described in the tactics notes.
+
+## Ship models, explosions and the warp after a won fight
+
+- Models are `NAME.3DV` (parts, vertices, UVs, normals) and `NAME.MTL` (36-byte records: average colour, image name at +16).
+  Axes: x right, **y down**, z forward. `tools/ships/` converts and installs new ones (`exp_ship.py`, `conv_ship.py`, `mkmtl.py`,
+  `patch_zip.py`; `patch_zip.py --revert` restores the original archive, `game/STTNG/*.IMG.orig` are the original loose pictures).
+- **Damaged textures**: when a ship is hit the game swaps each texture `X.IMG` for `DX.IMG`. A replaced texture needs its own
+  damaged version (`mkdamage.py`), or the ship wears the old model's skin from the first hit on. `STAT*.IMG` have none.
+- The lights about double a texture's brightness: light hulls need darkening (`GAIN`, `SAT`, `SOFT` in `conv_ship.py`).
+- Explosions: four sprite sets, table obj2+0x120d78, picked at random by obj1+0x6a6e0(ship). One is drawn green and the big one
+  uses colour 245 (magenta); `boom_recolour` in the host maps all four to fire colours once they are loaded.
+- Warp: ships are run by "TACTICS" scripts (`*.BIN`). Only `ENTERPRS.BIN`, page WARP_TO_STARBASE (command 44, argument 2), ends
+  a fight by warping out: obj1+0x7ef28 orders a course (obj2+0x120350 = 1, speed 730) and exit code 0x104. The host refuses it
+  while DELEGATE is on. What makes the game pick that page is not known. The log has `course:` lines for these variables.
+- The order above is not the only way: a mission script can lay in a course too (obj1+0x928e6 sets obj2+0x120350), seen after a won
+  fight. Every warp-out film is played by obj1+0x36566, "engage" of the navigation screen, called by its button or by the screen
+  itself for an ordered course (return address obj1+0x33a1f). The host refuses it when navigation opened within
+  60 s of tactical (button: within 3 s), unless the captain set the course (computer screen, obj1+0x44dbf) or the host let a warp out
+  of tactical through; the log line starts with `engage:`. Test: `STTNG_HOST_WARPAT=ms STTNG_HOST_WARPNOW=1` orders such a course in
+  mid-fight, `STTNG_HOST_NOGUARD=1` lets it go. Cause and timing: destroying a ship
+  (obj1+0x6b1c7) runs the mission script at once, before its explosion has played, so the explosion shows when tactical is back.
+- Worf's target: the captain's pick; with none, the first ship seen firing at the Enterprise, unless NO TARGET was picked.
+- Testing without a save: `STTNG_HOST_NOSAVE=1`, script `1:U:` (new game, opening fight after ~40 s). `STTNG_HOST_KILLAT`,
+  `BOOMAT`, `WARPAT` (ms after tactical opens) destroy the Warbird, show only its explosion, order the warp
+  (`STTNG_HOST_WORFWARP=1` lets it through).
+
+## True colour in the tactical 3D view (host/tcview.h, host/tcdraw.c)
+
+The game draws in 256 colours: shading, glows and see-through parts are looked up in palette tables. Instead the host always draws the wide tactical 3D view itself, in 24-bit colour.
+It needs WIDESCREEN; the other screens and the game's own FULL view stay 256-colour art.
+
+- **Hooks.** Every polygon goes through obj1+0xacd70 (with z-buffer) or obj1+0xaceb8 (without): cdecl (vertices, surface, type, n,
+  transparency 0..0x4000). The hooks only record the call; the game's own drawing is skipped. A vertex is 7 ints: x, y, z (bigger is
+  nearer), blend to the fog/shine colour, brightness (65536 = 1x), u, v (16.16). `type & 31` says flat/textured/shaded; types 2, 6, 9
+  and 11 have holes where the texel is 0.
+- **Drawing.** 8 worker threads, bands of 32 rows, SSE2, perspective-correct bilinear sampling with mipmaps. tcdraw.c is compiled
+  separately (-O3 -msse2) because the rest of the host must not use SSE on the game's stack.
+- **Textures.** `host/hd/NAME.bmp` (24-bit, any size) replaces the game's `TEXTURE\NAME.IMG`; without it the 8-bit texture is used.
+  The folder is not in git (made from game art). A thread of its own reads all of it when the game starts (1 to 30 s, by how busy
+  the disk is); until a picture is there its 8-bit version is shown, so a fight never waits for the disk. Holes come from the 8-bit original. A ship that is hit gets a nameless copy of its
+  texture with burn marks: a copy that matches at least half of a known original gets the full-colour texture, darkened the same way.
+- **Effects.** Small nameless pictures with holes (explosion frames, shield hits) are enlarged 4x, smooth and with soft edges.
+- **Speed.** 280-325 frames per second at 2048x840 in a test fight, next to 150-180 for the game's own drawing (both at once).
+- **Making them.** `tools/ships/conv_ship.py` with `HD=2` writes `OUT/hd/*.bmp` next to the 8-bit textures of a converted ship.
+  `tools/ships/mkhd.py` makes the rest from the game's textures upscaled 4x (Real-ESRGAN). The upscaler can fail halfway on a busy
+  GPU and still write garbage; mkhd.py compares each picture with its original and leaves out those that do not match.

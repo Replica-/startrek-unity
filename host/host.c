@@ -385,7 +385,7 @@ static void snd_queue(uint32_t slot, uint32_t src) { unsigned t = g_sq_tail; if 
 
 /* Mix n stereo frames at 44100 Hz into out (the voices are 22050 Hz mono, so each source sample is used for two frames). */
 /* ---- Host options (F10 menu), saved in sttng-host.ini next to the exe ---- */
-static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase, ssaa, asave, aslots, cam; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1, 1, 10, 3, 0 };
+static struct { int fullscreen, aspect, smooth, volume, mute, intro, combat, turn, wide, chase, ssaa, asave, aslots, cam, tc; } g_opt = { 0, 1, 1, 100, 0, 1, 0, 100, 0, 1, 1, 10, 3, 0, 1 };
 /* asave: AUTO-SAVE interval in minutes of play (0 = off); aslots: how many of the game's 9 save slots it rotates through,
  * counted from the last (3: slots 9, 8, 7). See autosave_pick. */
 /* wide: WIDESCREEN, a 16:9 picture (854x480) with a wider tactical screen; other screens are shown 4:3 in the middle.
@@ -438,6 +438,7 @@ static void opt_load(void)
     g_opt.turn = GetPrivateProfileIntA("game", "turn_speed", g_opt.turn, g_ini);
     if (g_opt.turn < 25 || g_opt.turn > 400) g_opt.turn = 100;
     g_opt.ssaa = GetPrivateProfileIntA("video", "view_supersample", g_opt.ssaa, g_ini) != 0;   /* 3D view drawn at 2x the window */
+    g_opt.tc = !getenv("STTNG_HOST_TC") || atoi(getenv("STTNG_HOST_TC"));   /* 3D view drawn by the host in 32-bit colour (tcview.h): always, but for testing */
     g_opt.chase = GetPrivateProfileIntA("game", "worf_tactics", g_opt.chase, g_ini) != 0;   /* Worf's tactics (worf_think) */
     g_opt.cam = GetPrivateProfileIntA("game", "tactical_camera", g_opt.cam, g_ini);   /* 0 auto (the game's cuts), 1 Enterprise, 2 target */
     if (g_opt.cam < 0 || g_opt.cam > 2) g_opt.cam = 0;
@@ -603,6 +604,7 @@ static volatile int g_int_retry;
 enum { WBUF_P = 2048, WBUF_H = 1024, WV_X = 319, WV_Y = 23, WV_W = 534, WV_H = 220 };
 static uint8_t g_wbuf[WBUF_P * (WBUF_H + 8)], g_wshow[WBUF_P * WBUF_H]; static volatile int g_wide_w, g_wide_h;
 static volatile int g_wide_on, g_wide_patched; static volatile unsigned g_wide_frames; static SRWLOCK g_wide_lock = SRWLOCK_INIT;
+#include "tcview.h"
 static volatile float g_out_k = 1.0f;                  /* window pixels per picture pixel (display thread) */
 /* The DAMAGE (0: the Enterprise) and SENSORS (1: the target) pictures of the tactical panel, drawn every frame by the game for
  * both at once (see the hook at obj1+0x72b74): palette indices of the panel area x DOLL_X.., y DOLL_Y.. */
@@ -1226,7 +1228,8 @@ static int targets_hit(int x, int y)        /* -2 outside the list, -1 its heade
  *     our shields are low or a fore section is nearly gone: run from the target (the aft towards it, its tube firing)
  *     until the shields are back over 60%.
  * Positions are ship+0x12c..+0x134; a ship's systems: ship+0x564 -> records at +0x20 (0x9c each), count at +0x24. */
-static volatile uint32_t g_capt_tgt;                    /* the captain's target (from the list), 0 = none: Worf stands by */
+static volatile uint32_t g_capt_tgt;                    /* the captain's target (from the list), 0 = none: Worf takes the first ship that fires at us */
+static volatile int g_capt_none;                        /* the captain picked NO TARGET himself: Worf stands by until he picks one or tactical is opened anew */
 static uint32_t g_seen_tgt; static int g_seen_ok;       /* the Enterprise's target as last seen with DELEGATE on */
 static uint32_t g_hostile[16]; static volatile int g_nhostile;
 static uint32_t g_worf_tgt;                             /* the target Worf fights, 0 = none */
@@ -1295,6 +1298,9 @@ static void v_norm(float *v) { float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] 
 /* Worf steers by writing the ship's destination (+0x1b8, flag +0x1c4) and speed (+0x190). When he stops (DELEGATE off, the
  * target gone, the fight won) they are put back as they were before he started: left at 400-999 with a destination set, the
  * game takes the ship to be under way to it and, leaving the tactical screen after the fight, goes into warp. */
+static int g_warp_patched, g_engage_patched;
+static volatile DWORD g_nav_t;                          /* when the navigation screen was opened */
+static volatile DWORD g_tac_t, g_warp_ok;                /* when the tactical screen was last up; when a warp out of it was let through */
 static int g_driven; static uint32_t g_driven_ent; static float g_o_dst[3], g_o_spd; static uint8_t g_o_flag;
 static void worf_grab(uint32_t ent)
 {
@@ -1307,6 +1313,29 @@ static void worf_release(uint32_t ent)
     if (!g_driven) return;
     memcpy((void *)(uintptr_t)(ent + 0x1b8), g_o_dst, 12); *(float *)(uintptr_t)(ent + 0x190) = g_o_spd; *(uint8_t *)(uintptr_t)(ent + 0x1c4) = g_o_flag;
     g_driven = 0; LOG("worf: ship released (speed %.0f, destination flag %d, as before)\n", g_o_spd, g_o_flag);
+}
+/* The game's explosions (four sprite sets, picked at random; table obj2+0x120d78, each: 'TRPS', +0xc frames, +0x14 width, +0x18 height,
+ * +0x1c a pointer to each frame's pixels) are drawn in greys, one set in green, and the big one uses colour 245, which is magenta
+ * in space. Once loaded and unpacked (+0x84 = 0) their colours are replaced by fire of the same brightness. The table maps
+ * its own fire colours to themselves, so a set done twice is unchanged. */
+static void boom_recolour(void)
+{
+    static const uint8_t fire[256] = {
+            0,121,108,113,113,117,113,112,108,101,127,114,117,89,113,114,114,86,122,89,102,86,89,86,89,108,114,113,113,108,104,108,
+            104,102,89,154,154,86,108,154,112,89,154,89,108,89,89,104,117,108,117,86,104,112,113,104,104,108,114,114,113,122,121,122,
+            101,108,113,101,86,108,108,108,108,86,108,89,108,154,89,89,127,122,117,117,114,114,86,104,86,89,112,104,102,89,102,108,
+            108,89,89,101,104,101,102,104,104,113,104,102,108,108,112,113,112,113,114,108,117,117,117,112,108,121,122,113,122,108,127,127,
+            121,121,122,114,113,117,112,108,104,102,89,86,154,127,127,127,86,101,86,127,117,117,108,102,89,101,154,86,89,102,108,112,
+            121,122,114,113,117,112,108,102,122,122,114,113,112,108,102,89,117,112,104,89,154,154,127,127,122,114,104,102,104,101,86,127,
+            122,122,114,113,117,108,104,101,127,154,86,89,89,101,102,102,127,154,86,89,102,108,117,114,122,114,113,117,108,104,89,154,
+            117,108,104,89,86,114,122,122,112,102,101,89,89,86,154,127,114,113,112,102,117,117,117,117,117,117,117,117,117,117,117,117 };
+    static DWORD last; DWORD now = GetTickCount(); if (last && now - last < 500) return; last = now;
+    for (int i = 0; i < 4; i++) {
+        uint32_t s = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x120d78 + 4 * i); if (!gp_ok(s) || *(uint32_t *)(uintptr_t)s != 0x53505254 || *(uint8_t *)(uintptr_t)(s + 0x84)) continue;
+        int n = *(int32_t *)(uintptr_t)(s + 0xc), sz = *(int32_t *)(uintptr_t)(s + 0x14) * *(int32_t *)(uintptr_t)(s + 0x18); if (n < 1 || n > 24 || sz < 1 || sz > 320 * 200) continue;
+        for (int f = 0; f < n; f++) { uint32_t q = *(uint32_t *)(uintptr_t)(s + 0x1c + 4 * f); if (!gp_ok(q)) continue;
+            uint8_t *b = (uint8_t *)(uintptr_t)q; for (int k = 0; k < sz; k++) b[k] = fire[b[k]]; }
+    }
 }
 static uint32_t worf_think(uint32_t *args, int *nargs)
 {
@@ -1337,7 +1366,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
     int hit = our_last && me.cur < our_last - 5; our_last = me.cur;
     /* the ships: who is attacking us */
     int cnt = *(int32_t *)(uintptr_t)pan; if (cnt < 0 || cnt > 16) cnt = 0;
-    uint32_t hs[16]; int nh = 0; static uint32_t hostile_seen[16]; static int nseen;
+    uint32_t hs[16]; int nh = 0; static uint32_t hostile_seen[16]; static int nseen; static uint32_t attacker; int att_ok = 0;   /* attacker: the first that fired at us */
     int naim = 0;                                               /* armed ships aiming at us: a hit is blamed only on a lone one */
     for (int i = 0; i < cnt; i++) { uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i);
         if (gp_ok(s) && s != ent && !*(int32_t *)(uintptr_t)(s + 0x24) && *(uint32_t *)(uintptr_t)(s + 0x548) == ent) naim++; }
@@ -1360,6 +1389,8 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         int aims = *(uint32_t *)(uintptr_t)(s + 0x548) == ent;
         float dd[3] = { p[0] - ((const float *)(uintptr_t)(ent + 0x12c))[0], p[1] - ((const float *)(uintptr_t)(ent + 0x12c))[1], p[2] - ((const float *)(uintptr_t)(ent + 0x12c))[2] };
         int closeby = sqrtf(dd[0] * dd[0] + dd[1] * dd[1] + dd[2] * dd[2]) < 6500.0f;
+        if (s == attacker && aims && st.wcap > 0) att_ok = 1;
+        if (fired && aims && !attacker) { attacker = s; att_ok = 1; }
         if (st.wcap > 0 && ((was && aims) || (aims && (fired || (hit && naim == 1 && closeby))))) {
             if (!was) LOG("hostile: %08x flagged (%s)\n", s, fired ? "its weapons fired" : "blamed for a hit");
             hs[nh++] = s;
@@ -1367,15 +1398,27 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         if (k < 0 && ntrk < 16) k = ntrk++;
         if (k >= 0) { trk[k].obj = s; if (trk[k].seen && st.cur < trk[k].sh - 5) LOG("damage: ship %08x shields %d -> %d, tick %d\n", s, trk[k].sh, st.cur, tick); trk[k].weap = st.weap; trk[k].sh = st.cur; trk[k].seen = 1; if (vel[0] || vel[1] || vel[2]) memcpy(trk[k].vel, vel, sizeof vel); memcpy(trk[k].pos, p, 12); }
     }
+    if (!att_ok) attacker = 0;                                  /* gone, disarmed or after someone else: the next one to fire */
     memcpy(hostile_seen, hs, nh * 4); nseen = nh;               /* (a ship that left or was destroyed drops out) */
     memcpy(g_hostile, hs, nh * 4); g_nhostile = nh;
     g_worf_on = deleg;
     if (getenv("STTNG_HOST_ENTDUMP")) { static int once; if (!once++) { LOG("entdump:"); for (int o = 0x170; o < 0x1d0; o += 4) LOG(" %x=%g/%08x", o, *(float *)(uintptr_t)(ent + o), *(uint32_t *)(uintptr_t)(ent + o)); LOG("\n"); } }
-    {   /* testing: STTNG_HOST_KILLAT=ms marks every hostile ship destroyed (flag +0x24) that long after the first call */
+    {   /* testing: STTNG_HOST_KILLAT=ms has the game destroy the first hostile ship (obj1+0x6b1c7(ship)) that long after the first call */
         static DWORD t0; static int done; const char *ka = getenv("STTNG_HOST_KILLAT");
-        if (ka && !done) { if (!t0) t0 = GetTickCount(); if (GetTickCount() - t0 > (DWORD)atoi(ka)) { done = 1; for (int i = 0; i < g_nhostile; i++) *(int32_t *)(uintptr_t)(g_hostile[i] + 0x24) = 1; LOG("test: %d hostile ships marked destroyed\n", g_nhostile); } } }
+        if (ka && !done) { if (!t0) t0 = GetTickCount(); if (GetTickCount() - t0 > (DWORD)atoi(ka) && g_nhostile) { done = 1; LOG("test: %d hostile ships, destroying %08x\n", g_nhostile, g_hostile[0]); args[0] = g_hostile[0]; *nargs = 1; return g_obj[0].base + 0x6b1c7; } } 
+        static DWORD tw; static int wdone; const char *wa = getenv("STTNG_HOST_WARPAT");   /* the script's "engage warp" */
+        if (wa && !wdone) { if (!tw) tw = GetTickCount(); if (GetTickCount() - tw > (DWORD)atoi(wa) && (getenv("STTNG_HOST_WARPNOW") || !*(int32_t *)(uintptr_t)(g_obj[1].base + 0x120dc0))) {
+            uint32_t pn = *(uint32_t *)(uintptr_t)(g_obj[1].base + 0x121380); wdone = 1; LOG("test: engage warp\n");
+            if (getenv("STTNG_HOST_WARPNOW")) {     /* mid-fight, as a script would leave it (the tail of obj1+0x7ef28): course ordered, over to navigation */
+                uint8_t *q = (uint8_t *)(uintptr_t)g_obj[1].base; *(uint32_t *)(q + 0x120350) = 1; *(uint32_t *)(q + 0x120354) = 0x2da;
+                *(uint32_t *)(q + 0x120ae8) = 0x104; *(uint32_t *)(q + 0x120df8) = 1; *(uint32_t *)(q + 0x120dc0) = 0;
+                args[0] = 1; *nargs = 1; return g_obj[0].base + 0x3f7ec; }
+            args[0] = *(uint32_t *)(uintptr_t)(pn + 0xc); *nargs = 1; return g_obj[0].base + 0x7ef28; } }
+        static DWORD tb; static int bdone; const char *ba = getenv("STTNG_HOST_BOOMAT");   /* the same, but only the explosion (obj1+0x6a6e0(ship)) */
+        if (ba && !bdone) { if (!tb) tb = GetTickCount(); if (GetTickCount() - tb > (DWORD)atoi(ba) && g_nhostile) { bdone = 1; LOG("test: exploding %08x\n", g_hostile[0]); args[0] = g_hostile[0]; *nargs = 1; return g_obj[0].base + 0x6a6e0; } } }
     if (!deleg) { worf_release(ent); g_worf_tgt = 0; g_worf_msg[0] = 0; mode = 0; g_seen_ok = 0; g_worf_mode = 0; return 0; }
-    /* the target: only the one the captain picks in the list (Worf never picks one himself); destroyed: back to none */
+    /* the target: the one the captain picks in the list. None picked: the first ship that fired at us (seen firing, not merely
+     * blamed for a hit), unless the captain chose NO TARGET. Destroyed: back to none. */
     uint32_t T = 0, capt = g_capt_tgt; const float *E = (const float *)(uintptr_t)(ent + 0x12c);
     /* The Enterprise's target (+0x548, what the list highlights) is kept at the captain's: the game picks one by itself when
      * a fight starts, and that must not send Worf in. A change just after a click in the game's own screen is the captain's. */
@@ -1388,6 +1431,7 @@ static uint32_t worf_think(uint32_t *args, int *nargs)
         g_seen_tgt = *(uint32_t *)(uintptr_t)(ent + 0x548); g_seen_ok = 1; }
     if (capt) { int alive = 0; for (int i = 0; i < cnt; i++) { uint32_t s = *(uint32_t *)(uintptr_t)(pan + 0x10 + 4 * i); if (s == capt && !*(int32_t *)(uintptr_t)(s + 0x24)) alive = 1; }
                 if (alive) T = capt; else { g_capt_tgt = capt = 0; *(uint32_t *)(uintptr_t)(ent + 0x548) = 0; LOG("worf: the target is gone; standing by\n"); } }
+    if (!T && attacker && !g_capt_none) { T = g_capt_tgt = attacker; LOG("worf: no target: taking %08x, the first to fire at us\n", T); }
     g_worf_tgt = T;
     if (!T) { worf_release(ent); mode = 0; g_worf_mode = 0; snprintf(g_worf_msg, sizeof g_worf_msg, "WORF: STANDING BY"); return 0; }
     *(uint32_t *)(uintptr_t)(ent + 0x548) = T;
@@ -1582,7 +1626,7 @@ static void targets_select(int r)         /* row r of the list: 0 NO TARGET, k s
     uint32_t v = 0;
     if (r > 0) { const TGT *t = &g_tl[r - 1]; if (sread32(t->obj + 0x14) != t->text || t->dead) return; v = t->obj; }
     LOG("target list: Enterprise target %08x -> %08x (%s)\n", targets_current(), v, r ? g_tl[r - 1].name : "NO TARGET");
-    g_capt_tgt = v;
+    g_capt_tgt = v; g_capt_none = !v;
     SIZE_T put; WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(g_tl_ent + 0x548), &v, 4, &put);
 }
 static void targets_scan(void)
@@ -2074,8 +2118,7 @@ static void wide_compose(uint32_t *cv, const uint32_t *px)
     int W = g_wide_w, H = g_wide_h;
     if (W > 0 && H > 0) {
         AcquireSRWLockShared(&g_wide_lock);
-        for (int y = 0; y < WV_H; y++) { const uint8_t *s = g_wshow + (y * H / WV_H) * WBUF_P; uint32_t *d = cv + (WV_Y + y) * CV_WIDE + WV_X;
-            for (int x = 0; x < WV_W; x++) { const uint8_t *p = g_pal[s[x * W / WV_W]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
+        for (int y = 0; y < WV_H; y++) view_row(cv + (WV_Y + y) * CV_WIDE + WV_X, y * H / WV_H, WV_W, ((uint32_t)W << 16) / WV_W);
         ReleaseSRWLockShared(&g_wide_lock);
     }
     for (int i = 0; i < g_vo_n; i++) cv[(WV_Y + g_vo_y[i]) * CV_WIDE + WV_X + (WV_W - 320) / 2 + g_vo_x[i]] = g_vo_c[i];
@@ -2229,9 +2272,15 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 static int miss; int tv = vm->bpp == 8 && tactical_visible(px), im = -1;
                 if (tv) tactical_index_match(snap, 1); else if (vm->bpp == 8) { im = tactical_index_match(snap, 0); if (im >= 44) tv = 1; }
                 int was = g_tactical;
-                if (tv) { miss = 0; g_tactical = 1; }
+                if (tv) { miss = 0; if (!g_tactical) g_capt_none = 0; g_tactical = 1; g_tac_t = GetTickCount(); }
                 else if (++miss > 30 || (im >= 0 && im < 30)) { g_tactical = 0; g_zoom_init = 0; }
                 if (was && !g_tactical && g_driven) worf_release(g_driven_ent);
+                {   /* what the game goes by when it leaves a screen for a warp: ordered course (pending, speed), warp now, red alert, tactical exit, course laid in */
+                    static int32_t lv[8]; int32_t v[8] = {0}; uint32_t o2 = g_obj[1].base, nv = 0;
+                    static const uint32_t off[7] = { 0x120350, 0x120354, 0x120358, 0x120dc0, 0x120df8, 0x120ae8, 0x12025c };
+                    for (int i = 0; i < 7; i++) sread(o2 + off[i], &v[i], i == 2 ? 1 : 4);
+                    if (sread(o2 + 0x120764, &nv, 4) && nv) sread(nv + 0xc, &v[7], 1);
+                    if (memcmp(v, lv, sizeof v)) { memcpy(lv, v, sizeof v); LOG("course: ordered %d (speed %d), warp now %d, alert %d, tactical over %d (code %x), speed %d, laid in %d\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); } }
                 if (was != g_tactical) LOG("tactical screen %s (combat fps cap %d)\n", g_tactical ? "on" : "off", g_opt.combat); }
             if (g_pause_shown && !g_paused) pause_button_draw(px, g_pause_hover);
             if (g_sndwalk_cut) { static uint32_t lc; uint32_t cc = *g_sndwalk_cut; if (cc != lc) { lc = cc; LOG("sound list: %u passes ended at a freed node\n", cc); } }
@@ -2283,8 +2332,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 static uint32_t vb[WBUF_P * WBUF_H]; int W = g_wide_w, H = g_wide_h;
                 if (W > 0 && H > 0) {
                     AcquireSRWLockShared(&g_wide_lock);
-                    for (int y = 0; y < H; y++) { const uint8_t *s = g_wshow + y * WBUF_P; uint32_t *d = vb + y * W;
-                        for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[s[x]]; d[x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); } }
+                    for (int y = 0; y < H; y++) view_row(vb + y * W, y, W, 0x10000);
                     ReleaseSRWLockShared(&g_wide_lock);
                     for (int i = 0; i < g_vo_n; i++) {            /* the game's own 2D in its view, scaled up (see view_overlay_find) */
                         int X0 = ((WV_W - 320) / 2 + g_vo_x[i]) * W / WV_W, X1 = ((WV_W - 320) / 2 + g_vo_x[i] + 1) * W / WV_W;
@@ -2313,7 +2361,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + OW * 480 * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = OW; ih.biHeight = -480;
                          fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(out, 1, OW * 480 * 4, f); fclose(f); }
                 int W = g_wide_w, H = g_wide_h; static uint32_t wpx[WBUF_P * WBUF_H];
-                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[g_wshow[y * WBUF_P + x]]; wpx[y * W + x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
+                AcquireSRWLockShared(&g_wide_lock); for (int y = 0; y < H; y++) view_row(wpx + y * W, y, W, 0x10000); ReleaseSRWLockShared(&g_wide_lock);
                 snprintf(fn, sizeof fn, "%sfire%uw.bmp", getenv("STTNG_HOST_SHOTFIRE"), g_frames_shown); f = fopen(fn, "wb");
                 if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + W * H * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = W; ih.biHeight = -H;
                          fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(wpx, 1, W * H * 4, f); fclose(f); }
@@ -2350,7 +2398,7 @@ static DWORD WINAPI disp_thread(LPVOID unused)
                          fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(out, 1, OW * 480 * 4, f); fclose(f); LOG("saved %s (mode %x) tick %u\n", fn, g_cur_mode, *(volatile uint32_t *)(uintptr_t)0x04149554u); }
                 if (L == 2 && getenv("STTNG_HOST_SHOTVIEW")) {  /* testing: also the 3D view at its drawing resolution */
                     int W = g_wide_w, H = g_wide_h; static uint32_t wpx[WBUF_P * WBUF_H];
-                    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint8_t *p = g_pal[g_wshow[y * WBUF_P + x]]; wpx[y * W + x] = ((p[0] * 255 / 63) << 16) | ((p[1] * 255 / 63) << 8) | (p[2] * 255 / 63); }
+                    AcquireSRWLockShared(&g_wide_lock); for (int y = 0; y < H; y++) view_row(wpx + y * W, y, W, 0x10000); ReleaseSRWLockShared(&g_wide_lock);
                     snprintf(fn, sizeof fn, "%s%uw.bmp", shot, g_frames_shown); f = fopen(fn, "wb");
                     if (f) { BITMAPFILEHEADER fh = {0x4D42, 54 + W * H * 4, 0, 0, 54}; BITMAPINFOHEADER ih = bi.bmiHeader; ih.biWidth = W; ih.biHeight = -H;
                              fwrite(&fh, 1, 14, f); fwrite(&ih, 1, 40, f); fwrite(wpx, 1, W * H * 4, f); fclose(f); }
@@ -3289,7 +3337,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             g_wide_w = (int)(WV_W * k) & ~3; g_wide_h = (int)(WV_H * k) & ~3;
             *rw = g_wide_w; *rh = g_wide_h; *(uint32_t *)(uintptr_t)(o2 + 0x1214c0) = WBUF_P;
             *(uint32_t *)(uintptr_t)(o2 + 0x1214ac) = (uint32_t)(uintptr_t)g_wbuf; g_wide_on = 1;
-            memset(g_wbuf, 0, sizeof g_wbuf); memset(g_wshow, 0, sizeof g_wshow);
+            memset(g_wbuf, 0, sizeof g_wbuf); memset(g_wshow, 0, sizeof g_wshow); tc_clear();
             LOG("widescreen: tactical view drawn at %dx%d\n", g_wide_w, g_wide_h);
         } else g_wide_on = 0;
         uint32_t tgt = c->Eip + 5 + *(int32_t *)(uintptr_t)(c->Eip + 1);   /* do the call it replaced */
@@ -3479,6 +3527,36 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_warp_patched && c->Eip == g_obj[0].base + 0x7ef28) {
+        /* "Engage warp" (obj1+0x7ef28(ship)): lays in a course to the nearer starbase and ends the fight. Only the Enterprise's
+         * tactic script orders it (enterprs.bin, page WARP_TO_STARBASE, command 44 with argument 2; nowarp.bin is the same
+         * script without it). With DELEGATE on that is Worf leaving on his own, right after a won fight: refused. */
+        uint32_t *sp = (uint32_t *)(uintptr_t)c->Esp;
+        if (*(uint8_t *)(uintptr_t)(g_obj[1].base + 0x120d95) && !getenv("STTNG_HOST_WORFWARP")) {
+            LOG("worf: the game's tactic script ordered warp to a starbase: refused (DELEGATE on)\n");
+            c->Eip = sp[0]; c->Esp += 4; return EXCEPTION_CONTINUE_EXECUTION; }
+        LOG("warp to a starbase ordered in tactical\n"); if (!getenv("STTNG_HOST_WORFWARP")) g_warp_ok = GetTickCount() | 1;
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip++;     /* the push ebx the INT3 replaced */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_engage_patched && c->Eip == g_obj[0].base + 0x3828f) {   /* navigation opens */
+        g_nav_t = GetTickCount(); c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip++; return EXCEPTION_CONTINUE_EXECUTION; }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_engage_patched && c->Eip == g_obj[0].base + 0x44dbf) {   /* the computer screen's set-course button: the captain's own */
+        g_warp_ok = GetTickCount() | 1; c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip++; return EXCEPTION_CONTINUE_EXECUTION; }
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_engage_patched && c->Eip == g_obj[0].base + 0x36566) {
+        /* "Engage" of the navigation screen (obj1+0x36566): the only thing that plays the warp-out films. Called by its ENGAGE
+         * button, or by the screen itself (return address obj1+0x33a1f) for a course a script ordered. When a ship is destroyed
+         * a mission script cuts away from tactical at once (the explosion plays when it is back); a warp in that gap, right
+         * after the fight and not the captain's, is refused: result 0 = to the bridge. Timed from tactical to navigation opening,
+         * as crew messages can hold the warp back for as long as nobody clicks them away. */
+        uint32_t *sp = (uint32_t *)(uintptr_t)c->Esp, o2 = g_obj[1].base, stt = sread32(o2 + 0x1215b8); DWORD now = GetTickCount(), ago = (g_nav_t ? g_nav_t : now) - g_tac_t; if ((int32_t)ago < 0) ago = 0;
+        int self = sp[0] == g_obj[0].base + 0x33a1f, no = g_tac_t && !(g_warp_ok && now - g_warp_ok < 120000) && (self ? ago < 60000u : now - g_tac_t < 3000u) && !getenv("STTNG_HOST_NOGUARD");
+        LOG("engage: %s, navigation opened %u ms after tactical, course order %d (speed %d), screen %x/%x/%x, event %08x: %s\n", self ? "ordered by a script" : "ENGAGE button", (unsigned)ago, sread32(o2 + 0x120350), sread32(o2 + 0x120354),
+            sread32(stt + 0x20), sread32(stt + 0x24), sread32(stt + 0x28), sread32(o2 + 0x121580), no ? "refused" : "let through");
+        if (no) { *(uint32_t *)(uintptr_t)(o2 + 0x120350) = 0; *(uint32_t *)(uintptr_t)(o2 + 0x120354) = 0; *(uint8_t *)(uintptr_t)(o2 + 0x120358) = 0;
+                  c->Eax = 0; c->Eip = sp[0]; c->Esp += 4; return EXCEPTION_CONTINUE_EXECUTION; }
+        c->Esp -= 4; *(uint32_t *)(uintptr_t)c->Esp = c->Ebx; c->Eip++; return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT && g_cam_patched &&
         (c->Eip == g_obj[0].base + 0x7f3d6 || c->Eip == g_obj[0].base + 0x7f45c)) {
         /* the tactical camera: obj1+0x7f45c(ship, preset, ..) queues an event shot, obj1+0x7f3d6(ship, preset) starts one. With the
@@ -3545,6 +3623,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
         {   /* Worf's tactics (see worf_think): when he fires, the host calls the game's function from here, returning to this
              * INT3 (the arguments are popped then). */
             static int ws; static uint32_t wreg[3], wpop;
+            if (g_tactical) boom_recolour();
             if (ws) { c->Esp += wpop; c->Eax = wreg[0]; c->Ecx = wreg[1]; c->Edx = wreg[2]; ws = 0; }
             else if (g_opt.chase && g_tactical) {
                 uint32_t args[3]; int na = 0, fn = (int)worf_think(args, &na);
@@ -3564,6 +3643,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
             AcquireSRWLockExclusive(&g_wide_lock);
             for (int y = 0; y < H; y++) memcpy(g_wshow + y * WBUF_P, g_wbuf + y * WBUF_P, W);
             g_wide_frames++; ReleaseSRWLockExclusive(&g_wide_lock);
+            tc_next_frame(W, H);
             {   static DWORD t0; static unsigned n0; DWORD now = GetTickCount();       /* the 3D view's frame rate, now and then */
                 if (!t0) { t0 = now; n0 = g_wide_frames; }
                 else if (now - t0 >= 10000) { LOG("tactical view: %.1f fps at %dx%d\n", (g_wide_frames - n0) * 1000.0 / (now - t0), W, H); t0 = now; n0 = g_wide_frames; } }
@@ -3583,6 +3663,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
                     int Y = H / 2 + (int)((y - vh / 2) * k), X0 = W / 2 + (int)((x - vw / 2) * k);
                     if (Y < 0 || Y + sz > H) continue;
                     while (X0 - per >= 0) X0 -= per;
+                    if (g_opt.tc) for (int X = X0; X + sz <= W; X += per) if (X >= 0)
+                        for (int dy = 0; dy < sz; dy++) for (int dx = 0; dx < sz; dx++) tc_star(X + dx, Y + dy, p);
                     for (int X = X0; X + sz <= W; X += per) if (X >= 0)
                         for (int dy = 0; dy < sz; dy++) for (int dx = 0; dx < sz; dx++) g_wbuf[(Y + dy) * WBUF_P + X + dx] = p;
                 }
@@ -3838,7 +3920,7 @@ int main(int argc, char **argv)
         static const uint8_t vwant[] = { 0x53, 0x56, 0x83, 0xEC, 0x24 };
         uint8_t *tp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x8a731), *fp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x729d3), *vp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0xa99b4);
         uint8_t *pp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x72b74);   /* after the panel tab is drawn: call obj1+0x8268d */
-        if (tp[0] == 0xE8 && fp[0] == 0xE8 && pp[0] == 0xE8 && !memcmp(vp, vwant, sizeof vwant)) { tp[0] = fp[0] = vp[0] = pp[0] = 0xCC; g_wide_patched = 1; LOG("widescreen: tactical view hooks installed (%s)\n", g_opt.wide ? "on" : "off"); }
+        if (tp[0] == 0xE8 && fp[0] == 0xE8 && pp[0] == 0xE8 && !memcmp(vp, vwant, sizeof vwant)) { tp[0] = fp[0] = vp[0] = pp[0] = 0xCC; g_wide_patched = 1; tc_install(); LOG("widescreen: tactical view hooks installed (%s)\n", g_opt.wide ? "on" : "off"); }
         else LOG("warning: unexpected bytes at the 3D view setup; no wide tactical view\n");
     }
     if (getenv("STTNG_HOST_COUNT")) {           /* testing: "a,b,..." obj1 offsets of a push ebx or a call to count */
@@ -3909,6 +3991,15 @@ int main(int argc, char **argv)
         if (okp) { for (int i = 0; i < 4; i++) *(uint8_t *)(uintptr_t)(g_obj[0].base + g_palsite[i].at) = 0xCC; g_pal_patched = 1; LOG("palette: upload loops hooked\n"); }
         else LOG("warning: unexpected bytes at the palette loops; not hooked\n");
     }
+    {   /* "engage warp" in tactical (see veh_inner) */
+        uint8_t *a = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x7ef28);
+        if (a[0] == 0x53 && a[1] == 0x56) { a[0] = 0xCC; g_warp_patched = 1; LOG("warp: tactical warp hook installed\n"); }
+        else LOG("warning: unexpected bytes at obj1+0x7ef28; Worf may still warp out\n");
+        a = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x36566);
+        uint8_t *nv = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x3828f), *cp = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x44dbf);
+        if (a[0] == 0x53 && a[1] == 0x56 && a[2] == 0x57 && nv[0] == 0x53 && nv[1] == 0x56 && cp[0] == 0x53 && cp[1] == 0x56) {
+            a[0] = nv[0] = cp[0] = 0xCC; g_engage_patched = 1; LOG("warp: engage hook installed\n"); }
+        else LOG("warning: unexpected bytes at obj1+0x36566; no check on warps after a fight\n"); }
     {   /* the tactical camera: INT3 on the first byte (push ebx) of obj1+0x7f3d6 and obj1+0x7f45c */
         uint8_t *a = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x7f3d6), *b = (uint8_t *)(uintptr_t)(g_obj[0].base + 0x7f45c);
         if (a[0] == 0x53 && a[1] == 0x56 && b[0] == 0x53 && b[1] == 0x56) { a[0] = 0xCC; b[0] = 0xCC; g_cam_patched = 1; LOG("camera: hooks installed\n"); }

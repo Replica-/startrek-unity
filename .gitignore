@@ -30,3 +30,6 @@ host.log
 host/sttng-host.ini
 host/sttng-host-test.exe
 host/sttng-host-test.ini
+
+# full-colour textures made from game art (tools/ships)
+/host/hd/
